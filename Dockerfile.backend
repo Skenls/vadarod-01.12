@@ -1,0 +1,28 @@
+# syntax=docker/dockerfile:1
+
+FROM node:22-bookworm-slim AS web-builder
+WORKDIR /app/frontend/frontend
+COPY frontend/frontend/package.json frontend/frontend/package-lock.json ./
+RUN npm ci
+COPY frontend/frontend/ ./
+RUN npx expo export --platform web
+
+FROM python:3.12-slim
+ENV PYTHONUNBUFFERED=1 \
+    UV_LINK_MODE=copy
+
+RUN pip install --no-cache-dir uv
+
+WORKDIR /app
+COPY pyproject.toml uv.lock ./
+RUN uv sync --locked --no-dev
+
+COPY backend/ ./backend/
+COPY docs/Хакатон/ ./docs/Хакатон/
+COPY --from=web-builder /app/frontend/frontend/dist ./frontend/frontend/dist
+
+RUN mkdir -p /app/.var
+
+EXPOSE 8000
+
+CMD ["sh", "-c", "uv run --locked --no-sync python -m backend.archive --db \"${VADAROD_DB:-/app/.var/demo.sqlite3}\" && exec uv run --locked --no-sync uvicorn backend.web:create_web_app --factory --host 0.0.0.0 --port 8000 --no-access-log"]

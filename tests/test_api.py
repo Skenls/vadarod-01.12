@@ -33,6 +33,28 @@ class APIBoundaryTests(unittest.TestCase):
         self.assertEqual(response.status_code, 422)
         self.assertNotIn("secret", response.text)
 
+    def test_allowed_ip_restricts_and_allows_web_and_api(self):
+        import os
+        from unittest.mock import patch
+        from backend.web import create_web_app
+
+        with patch.dict(os.environ, {"ALLOWED_IP": "10.20.30.40,192.168.1.0/24"}, clear=False):
+            restricted_web = self.enterContext(TestClient(create_web_app()))
+            self.assertEqual(restricted_web.get("/").status_code, 403)
+            self.assertEqual(restricted_web.get("/healthz").status_code, 403)
+
+            allowed_exact = self.enterContext(TestClient(create_web_app(), client=("10.20.30.40", 50000)))
+            self.assertEqual(allowed_exact.get("/").status_code, 200)
+            self.assertEqual(allowed_exact.get("/healthz").status_code, 200)
+
+            allowed_cidr = self.enterContext(TestClient(create_web_app(), client=("192.168.1.55", 50000)))
+            self.assertEqual(allowed_cidr.get("/").status_code, 200)
+
+        with patch.dict(os.environ, {"allowed_ip": "all"}, clear=False):
+            open_web = self.enterContext(TestClient(create_web_app(), client=("203.0.113.10", 50000)))
+            self.assertEqual(open_web.get("/", headers={"Host": "203.0.113.1:8000"}).status_code, 200)
+            self.assertEqual(open_web.get("/healthz", headers={"Host": "203.0.113.1:8000"}).status_code, 200)
+
 
 class ArchiveFlowTests(unittest.TestCase):
     def setUp(self):

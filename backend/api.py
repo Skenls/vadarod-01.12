@@ -3,6 +3,7 @@ from contextlib import asynccontextmanager, suppress
 from datetime import date, datetime
 from decimal import Decimal
 import hashlib
+import ipaddress
 import json
 import logging
 import os
@@ -27,7 +28,51 @@ COOKIE = "vadarod_demo"
 SESSION_LIFETIME = 8 * 60 * 60
 TRACE_LIFETIME = 10 * 60
 DEV_ORIGINS = {host: f"http://{host}:8081" for host in ("localhost", "127.0.0.1")}
+LOCAL_ALLOWED_IPS = frozenset({"127.0.0.1", "::1", "testclient"})
 LOG = logging.getLogger(__name__)
+
+
+def _parse_allowed_ips(raw_value: str | None):
+    """Parse ALLOWED_IP / allowed_ip config into (allow_all, exact_hosts, networks, is_local_only)."""
+    raw = (raw_value or "").strip()
+    if not raw:
+        return False, set(LOCAL_ALLOWED_IPS), [], True
+    tokens = [part.strip() for part in raw.replace(";", ",").split(",") if part.strip()]
+    if any(token.casefold() in {"all", "*"} for token in tokens):
+        return True, set(), [], False
+    exact: set[str] = set()
+    networks: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
+    local_only = True
+    for token in tokens:
+        try:
+            net = ipaddress.ip_network(token, strict=False)
+            networks.append(net)
+            if not net.is_loopback:
+                local_only = False
+        except ValueError:
+            exact.add(token)
+            if token not in LOCAL_ALLOWED_IPS:
+                local_only = False
+    return False, exact, networks, local_only
+
+
+def _is_ip_allowed(client_host: str | None, allow_all: bool, exact: set[str], networks) -> bool:
+    """Return True if the connecting client IP is permitted by ALLOWED_IP."""
+    if allow_all:
+        return True
+    if not client_host:
+        return False
+    if client_host in exact:
+        return True
+    try:
+        addr = ipaddress.ip_address(client_host)
+    except ValueError:
+        return False
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+        if str(addr) in exact:
+            return True
+    return any(addr in net for net in networks)
 
 
 class Input(BaseModel):
@@ -164,13 +209,18 @@ def create_app(path: Path | None = None, *, settle_delay=2.0):
             with suppress(asyncio.CancelledError):
                 await worker
 
+    allow_all_ips, allowed_exact_ips, allowed_networks, local_ips_only = _parse_allowed_ips(
+        os.environ.get("ALLOWED_IP") or os.environ.get("allowed_ip")
+    )
+
     app = FastAPI(title="Платёж с проверкой · Симуляция", lifespan=lifespan,
                   docs_url=None, redoc_url=None)
     app.add_middleware(
         CORSMiddleware, allow_origins=list(DEV_ORIGINS.values()), allow_credentials=True,
         allow_methods=["GET", "POST"], allow_headers=["Content-Type"],
     )
-    app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1", "testserver"])
+    trusted_hosts = ["localhost", "127.0.0.1", "testserver"] if local_ips_only else ["*"]
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=trusted_hosts)
 
     @app.middleware("http")
     async def protect_origin(request: Request, call_next):
@@ -186,6 +236,13 @@ def create_app(path: Path | None = None, *, settle_delay=2.0):
         response = await call_next(request)
         response.headers["Cache-Control"] = "no-store"
         return response
+
+    @app.middleware("http")
+    async def enforce_allowed_ip(request: Request, call_next):
+        client_host = request.client.host if request.client else None
+        if not _is_ip_allowed(client_host, allow_all_ips, allowed_exact_ips, allowed_networks):
+            return JSONResponse({"detail": "Доступ с вашего IP-адреса запрещён"}, status_code=403)
+        return await call_next(request)
 
     @app.exception_handler(RequestValidationError)
     async def validation_error(request, exc):

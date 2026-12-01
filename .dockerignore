@@ -1,0 +1,14 @@
+.git
+.venv
+.var
+.env
+.DS_Store
+__pycache__
+.pytest_cache
+.playwright-mcp
+apk
+screenshots
+**/node_modules
+frontend/frontend/.expo
+frontend/frontend/dist
+**/~$*

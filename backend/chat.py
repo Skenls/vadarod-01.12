@@ -241,7 +241,7 @@ def _model_reads_balance(url, query, *, model_name="qwen3:4b", model_key=None):
     try:
         target = urlsplit(url)
         if (
-            target.scheme != "http" or target.hostname not in {"localhost", "127.0.0.1", "::1"}
+            target.scheme != "http" or target.hostname not in {"localhost", "127.0.0.1", "::1", "llama"}
             or not target.path.endswith("/chat/completions") or target.query or target.fragment
             or target.username is not None
         ):
