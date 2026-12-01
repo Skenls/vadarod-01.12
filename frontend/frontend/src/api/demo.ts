@@ -1,3 +1,5 @@
+import Constants from 'expo-constants';
+
 export type DemoProfile = {
   id: number;
   name: string;
@@ -61,9 +63,16 @@ function apiBaseUrl(): string {
   if (configured) {
     return configured.replace(/\/+$/, '');
   }
-  const location = typeof window !== 'undefined' ? window.location : undefined;
-  if (location?.hostname) {
-    return __DEV__ ? `http://${location.hostname}:8000` : '';
+  if (typeof window !== 'undefined' && window.location?.hostname) {
+    return '';
+  }
+  const rawHost = Constants.expoConfig?.hostUri ?? Constants.expoGoConfig?.debuggerHost;
+  if (rawHost) {
+    const cleanHost = rawHost.replace(/^[a-z]+:\/\//i, '').split('/')[0];
+    const isTunnel =
+      !cleanHost.includes(':') ||
+      /\.(?:on\.expo\.app|exp\.direct|ngrok\.io|ngrok-free\.app|ngrok\.app)(?::\d+)?$/i.test(cleanHost);
+    return `${isTunnel ? 'https' : 'http'}://${cleanHost}`;
   }
   throw new DemoApiError(0, 'Укажите EXPO_PUBLIC_API_URL для подключения к симуляции');
 }

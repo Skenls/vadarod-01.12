@@ -35,7 +35,8 @@ services:
       context: .
       dockerfile: Dockerfile.backend
     env_file:
-      - .env
+      - path: .env
+        required: false
     environment:
       VADAROD_DB: /app/.var/demo.sqlite3
       OPENAI_BASE_URL: http://llama:11434/v1
@@ -54,9 +55,11 @@ services:
       context: .
       dockerfile: Dockerfile.expo
     env_file:
-      - .env
+      - path: .env
+        required: false
     environment:
-      EXPO_PUBLIC_API_URL: ${EXPO_PUBLIC_API_URL:-http://10.66.66.2:8000}
+      EXPO_PUBLIC_API_URL: ${EXPO_PUBLIC_API_URL:-}
+      EXPO_INTERNAL_API_URL: http://backend:8000
       EXPO_NO_TELEMETRY: "1"
     ports:
       - "8081:8081"

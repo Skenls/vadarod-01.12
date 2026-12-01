@@ -24,7 +24,7 @@ uv run --locked --env-file .env uvicorn backend.web:create_web_app --factory --h
 docker compose up --build
 ```
 
-Контейнер `expo` монтирует `${EXPO_HOME_DIR:-~/.expo}` и при отсутствии активной сессии (`expo whoami`) автоматически выполняет вход перед стартом (`EXPO_TOKEN`, `EXPO_USERNAME`/`EXPO_PASSWORD` или интерактивный `expo login --no-browser` при наличии TTY).
+Контейнер `expo` монтирует `${EXPO_HOME_DIR:-~/.expo}` и при отсутствии активной сессии (`expo whoami`) автоматически выполняет вход перед стартом (`EXPO_TOKEN`, `EXPO_USERNAME`/`EXPO_PASSWORD` или интерактивный `expo login --no-browser` при наличии TTY). Запросы `/api/*` и `/healthz` в dev/tunnel-режиме автоматически проксируются через Metro ([metro.config.js](../frontend/frontend/metro.config.js) → `EXPO_INTERNAL_API_URL=http://backend:8000`), поэтому ручная привязка к IP машины не требуется.
 
 Откройте [локальное демо](http://127.0.0.1:8000), нажмите «Войти в демо», затем плавающую кнопку чата справа внизу. Счета и документы берутся из того же профиля, который использует чат. Между организациями можно переключаться из шапки. P1, P2 и прогноз удобно запускать из подсказок в чате. Для работы в режиме разработки можно запустить `backend.api:create_app` вместо `backend.web:create_web_app` и выполнить `npm run web -- --localhost --port 8081` из `frontend/frontend`.
 
