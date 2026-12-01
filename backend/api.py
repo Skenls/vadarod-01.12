@@ -358,8 +358,8 @@ def create_app(path: Path | None = None, *, settle_delay=2.0):
         return {"status": "ok", "simulation": True}
 
     def run_chat(db, session, client, *, message="", account=None, trace_id=None, version=None, choice=None,
-                 model_classified_balance=False):
-        if message and chat.is_payment_status_question(message):
+                 intent=None):
+        if intent == "payment_status":
             if trace_id is not None:
                 trace_row(db, session, trace_id)
             draft = payment_draft_for_trace(db, session, trace_id)
@@ -372,7 +372,7 @@ def create_app(path: Path | None = None, *, settle_delay=2.0):
                 "data": {"payment_status": status} if status else {},
                 "actions": [], "can_continue": False, "simulation": True,
             }
-        if message and chat.is_explanation(message):
+        if intent == "explain":
             try:
                 previous = explanation(db, trace_row(db, session, trace_id))
             except HTTPException as exc:
@@ -395,7 +395,7 @@ def create_app(path: Path | None = None, *, settle_delay=2.0):
         try:
             result = chat.handle_chat(
                 db, client, message, account=account, context=context, choice=choice,
-                model_classified_balance=model_classified_balance,
+                intent=intent,
                 forecast_events={
                     row["account"]: json.loads(row["events"])
                     for row in db.execute("SELECT account, events FROM forecast_plans WHERE session=?", (session,))
@@ -452,20 +452,27 @@ def create_app(path: Path | None = None, *, settle_delay=2.0):
     def post_chat(body: ChatInput, request: Request, response: Response):
         if not body.message.strip():
             raise HTTPException(422, "Введите сообщение")
-        model_classified_balance = False
-        if model_url and body.trace_id is None and (query := chat.balance_query_for_model(body.message)):
-            if body.client_id is not None:
-                with connection(path) as db:
-                    _, client = session_for(db, request)
-                    if client != body.client_id:
-                        raise HTTPException(409, "Демо-профиль изменился. Обновите страницу")
-            model_classified_balance = chat.model_reads_balance(model_url, query, model_name=model_name, model_key=model_key)
+        pending_intent = None
+        if body.client_id is not None or body.trace_id is not None:
+            with connection(path) as db:
+                session, client = session_for(db, request)
+                if body.client_id is not None and client != body.client_id:
+                    raise HTTPException(409, "Демо-профиль изменился. Обновите страницу")
+                if body.trace_id is not None:
+                    previous = trace_row(db, session, body.trace_id)
+                    if previous["version"] == body.version and previous["expires_at"] > time() and previous["context"]:
+                        pending_intent = json.loads(previous["context"])["intent"]
+        intent = chat.classify_message(
+            model_url, body.message, pending_intent=pending_intent, model_name=model_name, model_key=model_key,
+        )
+        if intent is None:
+            raise HTTPException(503, "Локальная модель не ответила. Повторите запрос позже.")
         with connection(path, write=True) as db:
             session, client = session_for(db, request, response if body.client_id is None else None)
             if body.client_id is not None and client != body.client_id:
                 raise HTTPException(409, "Демо-профиль изменился. Обновите страницу")
             return run_chat(db, session, client, message=body.message, account=body.account,
-                            trace_id=body.trace_id, version=body.version, model_classified_balance=model_classified_balance)
+                            trace_id=body.trace_id, version=body.version, intent=intent)
 
     @app.post("/api/chat/choices")
     def post_choice(body: ChoiceInput, request: Request):

@@ -3,10 +3,13 @@ from pathlib import Path
 import sqlite3
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
 from backend import payments
+from chat_stub import classify_message
+
 from backend.api import COOKIE, create_app
 from backend.archive import import_archive
 from backend.storage import connection
@@ -14,6 +17,7 @@ from backend.storage import connection
 
 class DemoIntegrationTests(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch("backend.chat.classify_message", side_effect=classify_message))
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.path = Path(directory.name) / "db.sqlite3"

@@ -1,8 +1,11 @@
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 from fastapi.testclient import TestClient
+
+from chat_stub import classify_message
 
 from backend.api import create_app
 
@@ -16,8 +19,10 @@ class APIBoundaryTests(unittest.TestCase):
 
     def test_health_and_missing_import(self):
         self.assertEqual(self.http.get("/healthz").status_code, 200)
-        result = self.http.post("/api/chat", json={"message": "Сколько денег?"})
+        with patch("backend.chat.classify_message", return_value="balance"):
+            result = self.http.post("/api/chat", json={"message": "Сколько денег?"})
         self.assertEqual(result.status_code, 503)
+        self.assertEqual(result.json()["detail"], "Загрузите локальный банковский архив")
 
     def test_foreign_origin_and_host(self):
         payload = {"message": "Сколько денег?"}
@@ -77,6 +82,7 @@ class APIBoundaryTests(unittest.TestCase):
 
 class ArchiveFlowTests(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch("backend.chat.classify_message", side_effect=classify_message))
         from contextlib import closing
         import sqlite3
 
@@ -102,6 +108,18 @@ class ArchiveFlowTests(unittest.TestCase):
         response = self.http.post("/api/chat", json={"message": f"Повтори последний платёж {unp}, но на 850 BYN. Оставь 500"})
         self.assertEqual(response.status_code, 200)
         return response.json()
+
+    def test_chat_model_controls_even_familiar_requests(self):
+        with patch("backend.chat.classify_message", return_value="unknown"):
+            result = self.http.post("/api/chat", json={"message": "Сколько денег?"})
+        self.assertEqual(result.status_code, 200)
+        self.assertEqual(result.json()["state"], "clarification")
+        self.assertFalse(result.json()["data"])
+
+    def test_chat_fails_when_model_is_unavailable(self):
+        with patch("backend.chat.classify_message", return_value=None):
+            result = self.http.post("/api/chat", json={"message": "Сколько денег?"})
+        self.assertEqual(result.status_code, 503)
 
     def test_confirm_resume_and_settle_once(self):
         from unittest.mock import patch

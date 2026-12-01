@@ -17,7 +17,7 @@ INITIAL_BALANCE = 1_983_000
 @unittest.skipUnless(LIVE_PORT, "Set VADAROD_LIVE_PORT for an isolated local backend")
 class LiveChatTests(unittest.TestCase):
     def setUp(self):
-        self.http = HTTPConnection("127.0.0.1", int(LIVE_PORT), timeout=15)
+        self.http = HTTPConnection("127.0.0.1", int(LIVE_PORT), timeout=40)
         self.addCleanup(self.http.close)
         self.cookie = None
         session = self.request("/api/session", {"client_id": 2000000020})
@@ -61,6 +61,7 @@ class LiveChatTests(unittest.TestCase):
         choice = self.chat("Сколько сейчас на счёте?")
         self.assertEqual(choice["state"], "clarification")
         self.assertEqual(len(choice["data"]["options"]), 2)
+        self.assertIn({"event": "intent.local_model", "intent": "balance"}, self.trace(choice)["facts"])
         result = self.chat("Каков объём средств в моём распоряжении?", account=self.account)
         self.assertEqual(result["state"], "balance", result["message"])
         self.assertEqual(result["data"]["balance_cents"], INITIAL_BALANCE)
@@ -75,6 +76,7 @@ class LiveChatTests(unittest.TestCase):
         self.assertEqual(details["state"], "clarification")
         self.assertEqual(details["trace_id"], incomplete["trace_id"])
         self.assertIn("получателя", details["message"])
+        self.assertIn({"event": "intent.local_model", "intent": "continue"}, self.trace(details)["facts"])
         negative = self.chat(f"Повтори платёж {self.p1['recipient_unp']} на −850 BYN")
         self.assertEqual(negative["state"], "clarification")
         self.assertIn("больше нуля", negative["message"])
@@ -170,7 +172,7 @@ class LiveChatTests(unittest.TestCase):
         self.assertEqual(self.balance(), 1_898_000)
         self.assertEqual(self.request(f"{path}/confirm", confirmation)["document_id"], document_id)
 
-        deadline = monotonic() + 15
+        deadline = monotonic() + 30
         while self.request(path)["bank_status"] != 17041 and monotonic() < deadline:
             sleep(0.1)
         self.assertEqual(self.request(path)["bank_status"], 17041)

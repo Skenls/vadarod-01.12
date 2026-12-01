@@ -7,6 +7,7 @@ from unittest import TestCase
 from unittest.mock import patch
 
 from backend import chat
+from chat_stub import classify_message
 
 ACCOUNT = "BY00MOCK00000000000000000000"
 PAYEE = "BY00TEST00000000000000000000"
@@ -52,8 +53,12 @@ class ChatTests(TestCase):
         )
         self.enterContext(patch.object(chat, "bank", self.fake_bank))
 
-    def message(self, message, **kwargs):
-        return chat.handle_chat(None, "demo", message, today=TODAY, **kwargs)
+    def message(self, message, *, intent=None, **kwargs):
+        pending = (kwargs.get("context") or {}).get("intent")
+        return chat.handle_chat(
+            None, "demo", message, today=TODAY, **kwargs,
+            intent=intent or (classify_message(None, message, pending_intent=pending) if message else None),
+        )
 
     def test_repeat_and_reversed_roles(self):
         result = self.message("Оставь 500, повтори платёж ООО Тест на 1 000 BYN")
@@ -131,9 +136,9 @@ class ChatTests(TestCase):
                 self.assertNotIn("draft", self.message(message))
 
 
-    def test_local_model_only_accepts_supported_read_intent(self):
+    def test_local_model_accepts_only_known_intents(self):
         requests = []
-        answers = iter(("balance", "history"))
+        answers = iter(("balance", "execute_payment"))
 
         class Handler(BaseHTTPRequestHandler):
             def do_POST(self):
@@ -154,20 +159,17 @@ class ChatTests(TestCase):
             worker.start()
             try:
                 url = f"http://127.0.0.1:{server.server_port}/v1/chat/completions"
-                query = chat.balance_query_for_model("Каков объём средств в моём распоряжении")
-                accepted = chat.model_reads_balance(url, query, model_name="local-test-model", model_key="local-test-token")
-                read = self.message(query, account=ACCOUNT, model_classified_balance=accepted)
-                query = chat.balance_query_for_model("Сделай всё как в прошлый раз")
-                accepted = chat.model_reads_balance(url, query)
-                refused = self.message(query, account=ACCOUNT, model_classified_balance=accepted)
-                for phrase in ("Код 1234", "Деньги уже у получателя?", "Почему?", "Да", "Сколько денег?"):
-                    self.assertIsNone(chat.balance_query_for_model(phrase))
+                query = "Каков объём средств в моём распоряжении"
+                intent = chat.classify_message(url, query, model_name="local-test-model", model_key="local-test-token")
+                read = self.message(query, account=ACCOUNT, intent=intent)
+                rejected = chat.classify_message(url, "Код 1234")
             finally:
                 server.shutdown()
                 worker.join()
         self.assertEqual(read["state"], "balance")
         self.assertIn({"event": "intent.local_model", "intent": "balance"}, read["facts"])
-        self.assertNotIn("draft", refused)
+        self.assertIsNone(rejected)
+        self.assertNotIn("1234", requests[1][1]["messages"][1]["content"])
         self.assertEqual(len(requests), 2)
         self.assertEqual(requests[0][0], "/v1/chat/completions")
         self.assertEqual(requests[0][1]["model"], "local-test-model")

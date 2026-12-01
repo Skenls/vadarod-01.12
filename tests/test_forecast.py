@@ -23,10 +23,10 @@ class ForecastTests(unittest.TestCase):
         self.account = attrs["COMMON_COLUMNS_CUSTOMER_ACCOUNT"]
         self.unp = attrs["COMMON_COLUMNS_CONTRAGENT_IDENTIFICATION_NUMBER"]
 
-    def message(self, message, events=None, **options):
+    def message(self, message, events=None, *, intent="forecast", **options):
         return chat.handle_chat(
             self.db, CLIENT, message, today=TODAY, account=self.account,
-            forecast_events={self.account: events}, **options,
+            intent=intent if message else None, forecast_events={self.account: events}, **options,
         )
 
     def test_expense_trajectory_and_maximum_payment(self):
@@ -65,7 +65,7 @@ class ForecastTests(unittest.TestCase):
         self.assertIsNone(result["data"]["first_reserve_shortfall_date"])
         self.assertNotIn("draft", result)
         self.db.execute("UPDATE accounts SET balance_cents=1973000 WHERE number=?", (self.account,))
-        preview = self.message(f"Повтори последний платёж {self.unp} на 130 BYN")
+        preview = self.message(f"Повтори последний платёж {self.unp} на 130 BYN", intent="history")
         self.assertEqual(preview["draft"]["balance_cents"], 1_973_000)
         self.assertEqual(preview["draft"]["amount_cents"], 13_000)
         self.assertEqual(self.db.execute("SELECT COUNT(*) FROM documents").fetchone()[0], 30)
