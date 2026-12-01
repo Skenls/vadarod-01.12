@@ -85,6 +85,8 @@ class ChatInput(Input):
     account: Annotated[str, Field(max_length=32)] | None = None
     trace_id: UUID | None = None
     version: Annotated[int, Field(ge=1)] | None = None
+    draft_id: UUID | None = None
+    draft_version: Annotated[int, Field(ge=1)] | None = None
 
 
 class SessionInput(Input):
@@ -143,7 +145,7 @@ def explanation(db, row):
     }
     draft = payment_draft_for_trace(db, row["session"], row["id"])
     if draft is not None:
-        result["payment_status"] = payments.status_summary(draft)
+        result["payment_status"] = payments.status_summary(db, draft)
     return result
 
 
@@ -182,6 +184,8 @@ def demo_document(doc):
         "id": doc["id"],
         "status_id": status.get("id"),
         "status_name": status.get("name"),
+        "business_description": status.get("businessDescription"),
+        "declined": bank.is_declined(status),
         "document_number": attrs.get("COMMON_COLUMNS_DOC_NUMBER"),
         "document_date": document_day(attrs.get(bank.DOC_DATE)),
         "execution_date": document_day(attrs.get(bank.EXECUTED)),
@@ -205,13 +209,14 @@ def create_app(path: Path | None = None, *, settle_delay=2.0):
     model_name = os.environ.get("OPENAI_MODEL") or "qwen3:4b"
     model_key = os.environ.get("OPENAI_API_KEY") or None
     bank_token = os.environ.get("VADAROD_INTERNAL_BANK_TOKEN")
+    demo_decline = os.environ.get("VADAROD_DEMO_DECLINE") == "1"
     otp_secret = secrets.token_bytes(32)
 
     async def settlement():
         while True:
             await asyncio.sleep(0.25)
             try:
-                await asyncio.to_thread(payments.settle_due, path)
+                await asyncio.to_thread(payments.settle_due, path, declined=demo_decline)
             except (bank.BankError, sqlite3.Error):
                 LOG.error("Local bank settlement failed; pending operations will be retried")
 
@@ -363,7 +368,7 @@ def create_app(path: Path | None = None, *, settle_delay=2.0):
             if trace_id is not None:
                 trace_row(db, session, trace_id)
             draft = payment_draft_for_trace(db, session, trace_id)
-            status = payments.status_summary(draft) if draft is not None else None
+            status = payments.status_summary(db, draft) if draft is not None else None
             if draft is not None:
                 payments.audit(db, draft["trace_id"], "chat.result", draft["version"])
             return {
@@ -441,7 +446,7 @@ def create_app(path: Path | None = None, *, settle_delay=2.0):
                 (draft_id, current_id, session, client, encode(snapshot), time() + TRACE_LIFETIME),
             )
             payments.audit(db, current_id, "preview.ready", draft_id=draft_id)
-            draft = payments.public_draft(payments.get_draft(db, session, draft_id))
+            draft = payments.public_draft(db, payments.get_draft(db, session, draft_id))
             result.setdefault("data", {})["draft"] = draft
         return {
             **result, "trace_id": current_id, "version": step,
@@ -471,6 +476,16 @@ def create_app(path: Path | None = None, *, settle_delay=2.0):
             session, client = session_for(db, request, response if body.client_id is None else None)
             if body.client_id is not None and client != body.client_id:
                 raise HTTPException(409, "Демо-профиль изменился. Обновите страницу")
+            if body.draft_id is not None and chat.is_cancel_reply(body.message):
+                row = payments.get_draft(db, session, str(body.draft_id))
+                payments.check_version(row, body.draft_version)
+                draft = payments.public_draft(db, payments.cancel_draft(db, row))
+                payments.audit(db, draft["trace_id"], "chat.result", draft["version"])
+                return {
+                    "trace_id": draft["trace_id"], "state": "cancelled",
+                    "message": "Карточка отменена. Отправки в банк не было.",
+                    "data": {"draft": draft}, "actions": [], "can_continue": False, "simulation": True,
+                }
             return run_chat(db, session, client, message=body.message, account=body.account,
                             trace_id=body.trace_id, version=body.version, intent=intent)
 
@@ -494,13 +509,13 @@ def create_app(path: Path | None = None, *, settle_delay=2.0):
             rows = db.execute(
                 "SELECT * FROM payment_drafts WHERE session=? ORDER BY rowid DESC LIMIT 20", (session,),
             )
-            return {"drafts": [payments.public_draft(row) for row in rows], "simulation": True}
+            return {"drafts": [payments.public_draft(db, row) for row in rows], "simulation": True}
 
     @app.get("/api/drafts/{draft_id}")
     def read_draft(draft_id: UUID, request: Request):
         with connection(path) as db:
             session, _ = session_for(db, request)
-            return payments.public_draft(payments.get_draft(db, session, str(draft_id)))
+            return payments.public_draft(db, payments.get_draft(db, session, str(draft_id)))
 
     @app.post("/api/drafts/{draft_id}/signature-challenge")
     def challenge(draft_id: UUID, body: VersionInput, request: Request):
@@ -527,14 +542,7 @@ def create_app(path: Path | None = None, *, settle_delay=2.0):
             session, _ = session_for(db, request)
             row = payments.get_draft(db, session, str(draft_id))
             payments.check_version(row, body.version)
-            if row["stage"] != "cancelled":
-                payments.require_pending(row)
-                db.execute(
-                    "UPDATE payment_drafts SET stage='cancelled', otp_digest=NULL, otp_expires_at=NULL WHERE id=?",
-                    (str(draft_id),),
-                )
-                payments.audit(db, row["trace_id"], "draft.cancelled", row["version"])
-            return payments.public_draft(payments.get_draft(db, session, str(draft_id)))
+            return payments.public_draft(db, payments.cancel_draft(db, row))
 
     def bank_client(db, request, supplied=None):
         _, client = session_for(db, request)
@@ -635,12 +643,15 @@ def create_app(path: Path | None = None, *, settle_delay=2.0):
         request: Request,
         limit: Annotated[int, Query(ge=1, le=100)] = 20,
         offset: Annotated[int, Query(ge=0, le=2**31 - 1)] = 0,
+        declined: bool = False,
     ):
         with connection(path) as db:
             client = bank_client(db, request)
-            documents = bank.documents(db, client, limit=limit, offset=offset)
+            documents = bank.documents(db, client, limit=limit, offset=offset, declined_only=declined)
             next_offset = offset + len(documents)
-            if len(documents) < limit or not bank.documents(db, client, limit=1, offset=next_offset):
+            if len(documents) < limit or not bank.documents(
+                db, client, limit=1, offset=next_offset, declined_only=declined,
+            ):
                 next_offset = None
             return {
                 "documents": [demo_document(item) for item in documents],

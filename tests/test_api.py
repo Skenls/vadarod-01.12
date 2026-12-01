@@ -181,6 +181,72 @@ class ArchiveFlowTests(unittest.TestCase):
         self.assertEqual(other.get(f"/api/traces/{result['trace_id']}").status_code, 404)
         self.assertEqual(self.http.get(f"/api/traces/{result['trace_id']}").status_code, 200)
 
+    def test_chat_cancels_only_the_targeted_pending_card_and_invalidates_otp(self):
+        first = self.preview(20095193)["data"]["draft"]
+        second = self.preview(20095193)["data"]["draft"]
+        path = f"/api/drafts/{first['id']}"
+        version = {"version": first["version"]}
+        code = self.http.post(f"{path}/signature-challenge", json=version).json()["code"]
+        target = {"draft_id": first["id"], "draft_version": first["version"]}
+        answer = self.http.post("/api/chat", json={"message": "Нет, отмени.", **target}).json()
+        self.assertEqual(answer["state"], "cancelled")
+        self.assertEqual(answer["data"]["draft"]["id"], first["id"])
+        self.assertEqual(self.http.get(f"/api/drafts/{second['id']}").json()["stage"], "awaiting_confirmation")
+        self.assertEqual(self.http.post(f"{path}/confirm", json={**version, "code": code}).status_code, 409)
+        trace = self.http.get(f"/api/traces/{first['trace_id']}").json()
+        self.assertIn("draft.cancelled", [event["event"] for event in trace["events"]])
+        self.assertFalse(any(event["event"].startswith("bank.")
+                             and event.get("operation") in {"create", "patch", "sign"}
+                             for event in trace["events"]))
+
+    def test_preview_rejects_long_payment_purpose_before_sms(self):
+        unp = self.attrs[20095193]["COMMON_COLUMNS_CONTRAGENT_IDENTIFICATION_NUMBER"]
+        message = f"Оплати 850 BYN для {unp}, назначение: " + "а" * 211
+        account = self.attrs[20095193]["COMMON_COLUMNS_CUSTOMER_ACCOUNT"]
+        result = self.http.post("/api/chat", json={"message": message, "account": account}).json()
+        self.assertEqual(result["state"], "invalid_payment", result)
+        self.assertIn("210", result["message"])
+        self.assertNotIn("draft", result["data"])
+
+    def test_empty_search_continues_with_new_period(self):
+        unp = self.attrs[20095193]["COMMON_COLUMNS_CONTRAGENT_IDENTIFICATION_NUMBER"]
+        empty = self.http.post("/api/chat", json={"message": f"Найди платёж {unp} за 01.01.2000"}).json()
+        self.assertEqual(empty["state"], "not_found")
+        self.assertTrue(empty["can_continue"])
+        with patch("backend.chat.classify_message", return_value="unknown"):
+            result = self.http.post("/api/chat", json={
+                "message": "за ноябрь 2026", "trace_id": empty["trace_id"], "version": empty["version"],
+            }).json()
+        self.assertEqual(result["trace_id"], empty["trace_id"])
+        self.assertEqual(result["state"], "transactions", result)
+
+    def test_balance_retry_reuses_payment_context(self):
+        from backend import bank
+
+        with patch.object(bank, "balance", side_effect=bank.BankError(502, "DEMO_READ", "failure")):
+            result = self.preview(20095193)
+        self.assertEqual(result["state"], "bank_error")
+        self.assertTrue(result["can_continue"])
+        self.assertEqual(result["data"]["options"][0]["id"], "retry")
+        retried = self.http.post("/api/chat/choices", json={
+            "trace_id": result["trace_id"], "version": result["version"], "choice": "retry",
+        }).json()
+        self.assertEqual(retried["state"], "preview", retried)
+        self.assertEqual(retried["trace_id"], result["trace_id"])
+
+    def test_counterparty_check_reads_the_local_directory_by_unp(self):
+        unp = self.attrs[20095193]["COMMON_COLUMNS_CONTRAGENT_IDENTIFICATION_NUMBER"]
+        with patch("backend.chat.classify_message", return_value="check_recipient"):
+            question = self.http.post("/api/chat", json={"message": "Проверь контрагента по УНП"}).json()
+        self.assertTrue(question["can_continue"])
+        with patch("backend.chat.classify_message", return_value="unknown"):
+            result = self.http.post("/api/chat", json={
+                "message": unp, "trace_id": question["trace_id"], "version": question["version"],
+            }).json()
+        self.assertEqual(result["state"], "counterparty_check", result)
+        self.assertEqual(result["data"]["recipient"]["unp"], unp)
+        self.assertNotIn("draft", result["data"])
+
     def test_chat_explains_the_failed_read_and_preserves_bank_error_code(self):
         from unittest.mock import patch
         from backend import bank
@@ -221,11 +287,15 @@ class ArchiveFlowTests(unittest.TestCase):
         self.assertEqual(status["state"], "payment_status", status)
         self.assertEqual(status["trace_id"], result["trace_id"])
         self.assertIn("исполнение ещё не подтверждено", status["message"])
+        self.assertIn("ручной разбор", status["message"])
+        self.assertIn("5–10 минут", status["message"])
+        self.assertIn("Документах", status["message"])
         summary = status["data"]["payment_status"]
         self.assertEqual(summary["bank_status"], 17020)
         self.assertEqual(summary["source"], "mock_sign")
         self.assertEqual(summary["beneficiary_credit"], "unknown")
         self.assertEqual(summary["document_id"], accepted["document_id"])
+        self.assertEqual(accepted["payment_status"], summary)
 
         with connection(self.path, write=True) as db:
             db.execute("UPDATE payment_drafts SET execute_at=0 WHERE id=?", (draft["id"],))
@@ -234,6 +304,7 @@ class ArchiveFlowTests(unittest.TestCase):
         status = self.http.post("/api/chat", json=scoped).json()
         self.assertIn("на стороне плательщика", status["message"])
         self.assertIn("зачислении получателю", status["message"])
+        self.assertIn("сверку", status["message"])
         summary = status["data"]["payment_status"]
         self.assertEqual(summary["bank_status"], 17041)
         self.assertEqual(summary["source"], "payer_document")
@@ -246,8 +317,7 @@ class ArchiveFlowTests(unittest.TestCase):
         self.assertEqual(other.post("/api/chat", json=scoped).status_code, 404)
 
     def test_settlement_observes_bank_decline_without_reporting_execution(self):
-        from unittest.mock import patch
-        from backend import bank, payments
+        from backend import payments
         from backend.storage import connection
 
         result = self.preview(20095193)
@@ -258,9 +328,7 @@ class ArchiveFlowTests(unittest.TestCase):
         accepted = self.http.post(f"{path}/confirm", json={**version, "code": code}).json()
         with connection(self.path, write=True) as db:
             db.execute("UPDATE payment_drafts SET execute_at=0 WHERE id=?", (draft["id"],))
-        settle = bank.settle
-        with patch.object(bank, "settle", side_effect=lambda *args: settle(*args, declined=True)):
-            payments.settle_due(self.path)
+        payments.settle_due(self.path, declined=True)
         status = self.http.post("/api/chat", json={"message": "Какой статус платежа?"}).json()
         self.assertEqual(status["state"], "payment_status", status)
         summary = status["data"]["payment_status"]
@@ -268,10 +336,32 @@ class ArchiveFlowTests(unittest.TestCase):
         self.assertEqual(summary["source"], "payer_document")
         self.assertIsNone(summary["bank_status"])
         self.assertIn("отклонён", status["message"])
+        document_id = accepted["document_id"]
+        source = self.http.get(f"/api/documents/{document_id}").json()
+        reason = source["status"]["businessDescription"]
+        self.assertTrue(reason)
+        document = self.http.get(f"/api/documents/{document_id}?view=demo").json()
+        self.assertTrue(document["declined"])
+        self.assertEqual(document["business_description"], reason)
+        filtered = self.http.get("/api/documents", params={"declined": True, "limit": 1}).json()
+        self.assertEqual(filtered["documents"], [document])
+        self.assertIsNone(filtered["next_offset"])
+        self.assertEqual(summary["business_description"], reason)
+        self.assertIn(reason, status["message"])
+        self.assertIn("Сверьте реквизиты", status["message"])
+        restored = self.http.get(path).json()
+        self.assertEqual(restored["payment_status"], summary)
+        self.assertEqual(restored["business_description"], reason)
+        repeated = self.http.post(f"{path}/confirm", json={**version, "code": code}).json()
+        self.assertEqual(repeated["document_id"], document_id)
+        self.assertEqual(repeated["stage"], "declined")
         with connection(self.path) as db:
             self.assertEqual(db.execute("SELECT COUNT(*) FROM movements").fetchone()[0], 0)
             self.assertEqual(db.execute("SELECT COUNT(*) FROM reservations").fetchone()[0], 0)
         trace = self.http.get(f"/api/traces/{result['trace_id']}").json()
+        self.assertEqual(trace["payment_status"], summary)
+        self.assertTrue(any(event["event"] == "sign.accepted" and event["bank_status"] == 17020
+                            and event["document_id"] == document_id for event in trace["events"]))
         self.assertTrue(any(event["event"] == "payment.declined" and event["document_id"] == accepted["document_id"]
                             for event in trace["events"]))
 

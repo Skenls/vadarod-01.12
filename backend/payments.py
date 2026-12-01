@@ -36,14 +36,19 @@ def get_draft(db, session, draft_id):
     return row
 
 
-def public_draft(row):
+def draft_stage(row):
     stage = row["stage"]
     if stage in PENDING and row["expires_at"] <= time():
-        stage = "expired"
-    elif stage == "awaiting_code" and (
+        return "expired"
+    if stage == "awaiting_code" and (
         (row["otp_expires_at"] or 0) <= time() or row["otp_attempts"] >= 5
     ):
-        stage = "awaiting_confirmation"
+        return "awaiting_confirmation"
+    return stage
+
+
+def public_draft(db, row):
+    stage = draft_stage(row)
     actions = {
         "awaiting_confirmation": ["request_signature", "cancel"],
         "awaiting_code": ["confirm", "cancel"],
@@ -53,24 +58,32 @@ def public_draft(row):
     }.get(stage, [])
     if row["otp_attempts"] >= 5 and stage in PENDING:
         actions = ["cancel"]
+    status = status_summary(db, row) if stage in BANK_STATUS or stage == "declined" else None
     return {
         "id": row["id"], "version": row["version"], "trace_id": row["trace_id"],
         "stage": stage, "expires_at": row["expires_at"], "simulation": True,
         "bank_status": BANK_STATUS.get(stage),
+        "business_description": status["business_description"] if status else None,
+        "payment_status": status,
         "document_id": row["document_id"], "payment": json.loads(row["snapshot"]),
         "actions": actions,
     }
 
 
-def status_summary(row):
-    draft = public_draft(row)
-    stage = draft["stage"]
+def status_summary(db, row):
+    stage = draft_stage(row)
     source, message = {
         "awaiting_second_signature": ("mock_sign", "Банк ожидает вторую подпись. Источник — ответ симулятора подписания."),
         "accepted": ("mock_sign", "Платёж принят банком, исполнение ещё не подтверждено. "
-                     "Источник — ответ симулятора подписания. Данных о зачислении получателю нет."),
+                     "Источник — ответ симулятора подписания. Маршрут межбанковского платежа проходит "
+                     "через СДБО, АБС плательщика, BISS и банк получателя. В лекции приведён ориентир "
+                     "от 5–10 минут до 2–3 банковских дней. Комплаенс, ручной разбор и запрос документов "
+                     "могут задержать прохождение. Проверьте это же поручение позже в «Документах». "
+                     "Данных о зачислении получателю нет."),
         "executed": ("payer_document", "Платёж исполнен в симуляции на стороне плательщика. "
-                     "Источник — статус поручения плательщика. Данных о зачислении получателю нет."),
+                     "Источник — статус поручения плательщика. Данных о зачислении получателю нет. "
+                     "Получатель может проверить свою выписку. Если деньги ещё не видны, "
+                     "банки могут провести сверку по поручению."),
         "declined": ("payer_document", "Платёж отклонён. Источник — статус поручения плательщика."),
         "awaiting_confirmation": ("draft", "Карточка ожидает подтверждения. Отправки в банк ещё не было."),
         "awaiting_code": ("draft", "Карточка ожидает ввода учебного кода. Отправки в банк ещё не было."),
@@ -78,9 +91,19 @@ def status_summary(row):
         "expired": ("draft", "Срок карточки истёк. Отправки в банк не было."),
         "stale": ("draft", "Обработка остановлена. Проверьте карточку и подготовьте новую."),
     }.get(stage, ("draft", "Подтверждение получено. Статус банка пока неизвестен. Проверьте эту же карточку."))
+    business_description = None
+    next_step = None
+    if stage == "declined":
+        status = bank.document(db, row["client_id"], row["document_id"])["status"]
+        business_description = status.get("businessDescription")
+        next_step = ("Откройте поручение в «Документах». Сверьте реквизиты с получателем "
+                     "перед подготовкой нового платежа.")
+        reason = business_description or "Причина в поручении не указана."
+        message = f"{message} {reason} Резерв снят, списания по поручению не было. {next_step}"
     return {
-        "document_id": draft["document_id"], "stage": stage, "bank_status": draft["bank_status"],
+        "document_id": row["document_id"], "stage": stage, "bank_status": BANK_STATUS.get(stage),
         "source": source, "beneficiary_credit": "unknown", "message": message,
+        "business_description": business_description, "next_step": next_step,
     }
 
 
@@ -90,8 +113,19 @@ def check_version(row, version):
 
 
 def require_pending(row):
-    if public_draft(row)["stage"] not in PENDING:
+    if draft_stage(row) not in PENDING:
         raise HTTPException(409, "Карточка больше не ожидает подтверждения")
+
+
+def cancel_draft(db, row):
+    if row["stage"] != "cancelled":
+        require_pending(row)
+        db.execute(
+            "UPDATE payment_drafts SET stage='cancelled', otp_digest=NULL, otp_expires_at=NULL WHERE id=?",
+            (row["id"],),
+        )
+        audit(db, row["trace_id"], "draft.cancelled", row["version"])
+    return get_draft(db, row["session"], row["id"])
 
 
 def otp_digest(secret, draft_id, version, value):
@@ -100,6 +134,7 @@ def otp_digest(secret, draft_id, version, value):
 
 def issue_challenge(db, row, secret):
     require_pending(row)
+    bank.validate_payment_fields(json.loads(row["snapshot"]))
     if row["otp_attempts"] >= 5:
         raise HTTPException(429, "Лимит попыток исчерпан. Подготовьте новую карточку")
     if row["otp_expires_at"] and row["otp_expires_at"] > time():
@@ -262,10 +297,10 @@ def advance(path: Path, session, draft_id, actor, *, delay):
             raise HTTPException(503 if getattr(exc, "status", 503) >= 500 else 409,
                                 "Операция остановлена. Проверьте состояние карточки") from exc
     with connection(path) as db:
-        return public_draft(get_draft(db, session, draft_id))
+        return public_draft(db, get_draft(db, session, draft_id))
 
 
-def settle_due(path: Path):
+def settle_due(path: Path, *, declined=False):
     with connection(path, write=True) as db:
         rows = db.execute(
             "SELECT * FROM payment_drafts WHERE stage='accepted' AND execute_at<=? ORDER BY execute_at LIMIT 20",
@@ -276,11 +311,11 @@ def settle_due(path: Path):
                 db.execute("SAVEPOINT settle_payment")
                 document = bank.document(db, row["client_id"], row["document_id"])
                 if document["status"]["id"] == BANK_STATUS["accepted"]:
-                    document = bank.settle(db, row["client_id"], row["document_id"])
+                    document = bank.settle(db, row["client_id"], row["document_id"], declined=declined)
                 status = document["status"]
                 if status["id"] == BANK_STATUS["executed"]:
                     stage = "executed"
-                elif status["name"] == "Отклонен":
+                elif bank.is_declined(status):
                     stage = "declined"
                 else:
                     raise bank.BankError(502, "UNKNOWN_SETTLEMENT_STATUS", "Статус исполнения неизвестен.")

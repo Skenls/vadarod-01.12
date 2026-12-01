@@ -25,6 +25,7 @@ type ChatProps = {
   onClose: () => void;
   onOpenDocument: OpenDocument;
   clientId: number;
+  recipientCheckRequest: number;
 };
 
 type Trace = { trace_id: string; version: number };
@@ -36,6 +37,11 @@ type Transaction = {
   recipient_name: string | null;
   purpose: string | null;
 };
+type PaymentStatus = {
+  document_id: number | null;
+  message: string;
+  next_step?: string | null;
+};
 type Draft = {
   id: string;
   trace_id: string;
@@ -43,7 +49,9 @@ type Draft = {
   stage: string;
   expires_at: number;
   bank_status: number | null;
+  business_description: string | null;
   document_id: number | null;
+  payment_status?: PaymentStatus | null;
   actions: string[];
   payment: {
     account: string;
@@ -91,6 +99,13 @@ type Forecast = {
   first_reserve_shortfall_date?: string | null;
   calendar_status?: string;
   events?: { date: string; amount_cents: number; source: string; kind?: string; document_id?: number }[];
+  recurring_estimates?: {
+    date: string;
+    amount_cents: number;
+    recipient_name: string | null;
+    source_documents: { document_id: number; execution_date: string }[];
+  }[];
+  recurring_status?: 'proposed' | 'included';
   trajectory?: ProjectionRow[];
   conditional?: {
     trajectory: ProjectionRow[];
@@ -119,7 +134,7 @@ type AuditEntry = Calculation & {
   horizon?: string;
   horizon_balance_cents?: number;
 };
-type Explanation = { trace_id: string; facts: AuditEntry[]; events: AuditEntry[] };
+type Explanation = { trace_id: string; facts: AuditEntry[]; events: AuditEntry[]; payment_status?: PaymentStatus };
 type ChatData = Calculation & Forecast & Partial<Explanation> & {
   account?: string;
   observed_at?: string;
@@ -130,7 +145,7 @@ type ChatData = Calculation & Forecast & Partial<Explanation> & {
   directory?: { recipient_id: number; account: string }[];
   bic_comparison?: string;
   draft?: Draft;
-  payment_status?: { document_id: number | null };
+  recipient?: { name: string; unp: string; account: string; bic: string; bank: string | null };
 };
 type Response = {
   trace_id: string | null;
@@ -143,7 +158,7 @@ type Response = {
 };
 type Turn = { label: string; reply: Response };
 type ChatCommand =
-  | { message: string; trace?: Trace; label?: string }
+  | { message: string; trace?: Trace; draft?: Pick<Draft, 'id' | 'version'>; label?: string }
   | { choice: Choice; trace: Trace }
   | { sample: number; label: string; intent: 'repeat' | 'find' | 'conflict' };
 
@@ -158,6 +173,7 @@ const time = (value: number) => timeFormat.format(value * 1000);
 const errorMessage = (error: unknown) => error instanceof Error ? error.message : 'Запрос не выполнен. Попробуйте ещё раз.';
 const isSessionError = (error: unknown) => error instanceof DemoApiError && [401, 404].includes(error.status);
 const draftPath = (draft: Draft) => `/api/drafts/${draft.id}`;
+const isOpenDraft = (draft: Draft) => ['awaiting_confirmation', 'awaiting_code'].includes(draft.stage);
 
 function Action({
   label, onPress, icon, variant = 'subtle', disabled = false, expanded,
@@ -173,6 +189,7 @@ function Action({
   return (
     <Pressable
       accessibilityRole="button"
+      accessibilityLabel={label}
       accessibilityState={{ disabled, expanded }}
       onPress={onPress}
       disabled={disabled}
@@ -225,6 +242,7 @@ const forecastSources: Record<string, string> = {
   user_receipt: 'Ожидаемое поступление',
   expected_receipt: 'Ожидаемое поступление',
   assumed_repeat: 'Допущение по истории',
+  estimated_recurring: 'Оценка регулярного списания',
   new_payment: 'Предполагаемая оплата',
   balance: 'Доступный остаток',
   bank_balance: 'Доступный остаток',
@@ -305,6 +323,25 @@ function ForecastCard({ data, onOpen }: { data: ChatData; onOpen: OpenDocument }
           <Source id={event.document_id} onOpen={onOpen} label="Открыть исходный платёж" />
         </View>
       ))}
+      {!!data.recurring_estimates?.length && (
+        <View style={s.conditional}>
+          <Text style={s.cardTitle}>Оценка регулярных списаний</Text>
+          <Text style={s.small}>
+            {data.recurring_status === 'included'
+              ? 'Эти списания учтены в условном прогнозе.'
+              : 'Подтвердите допущение, чтобы учесть эти списания в условном прогнозе.'}
+          </Text>
+          {data.recurring_estimates.map((estimate, i) => (
+            <View key={i} style={s.event}>
+              <Field label={estimate.recipient_name ?? 'Получатель не указан'} value={`${day(estimate.date)} · ${money(estimate.amount_cents)}`} />
+              {estimate.source_documents.map((tx) => (
+                <Source key={tx.document_id} id={tx.document_id} onOpen={onOpen}
+                  label={`Платёж за ${day(tx.execution_date)} · № ${tx.document_id}`} />
+              ))}
+            </View>
+          ))}
+        </View>
+      )}
     </Card>
   );
 }
@@ -346,6 +383,7 @@ const eventNames: Record<string, string> = {
   'input.invalid': 'Ввод требует исправления', 'intent.unknown': 'Запрос требует уточнения',
   'intent.local_model': 'Намерение распознано локальной моделью', 'clarification.invalid_choice': 'Вариант недоступен',
   'payment.missing_fields': 'Не заполнены обязательные поля', 'account.unavailable': 'Счёт недоступен',
+  'payment.structure_invalid': 'Поручение не прошло проверку структуры',
   'payment.ineligible_request': 'Команда требует уточнения', 'payment.unsupported_parameters': 'Неподдерживаемые параметры платежа',
 };
 
@@ -388,6 +426,12 @@ function Audit({ data, onOpen }: { data: Explanation; onOpen: OpenDocument }) {
   return (
     <Card>
       <Text style={s.cardTitle}>Как получен результат</Text>
+      {data.payment_status && (
+        <>
+          <Text style={s.body}>{data.payment_status.message}</Text>
+          <Source id={data.payment_status.document_id} onOpen={onOpen} />
+        </>
+      )}
       {facts.map((entry, i) => <AuditRow key={i} entry={entry} onOpen={onOpen} />)}
       {data.events.length > 0 && (
         <>
@@ -457,7 +501,7 @@ const stages: Record<string, { heading: string; detail: string; source?: string 
   },
   declined: {
     heading: 'Отклонён банком',
-    detail: 'Проверьте журнал и реквизиты.',
+    detail: 'Откройте поручение и проверьте реквизиты.',
     source: 'Статус поручения в банке плательщика',
   },
   cancelled: { heading: 'Отменён', detail: 'Локальная карточка закрыта.' },
@@ -465,36 +509,48 @@ const stages: Record<string, { heading: string; detail: string; source?: string 
   expired: { heading: 'Срок карточки истёк', detail: 'Начните новый запрос, чтобы подготовить новую карточку.' },
 };
 
+function PaymentRoute() {
+  return (
+    <View style={s.timeline}>
+      <Text style={s.fieldValue}>Путь межбанковского платежа</Text>
+      <Field label="СДБО · система дистанционного обслуживания" value="Поручение подписано и принято банком · 17020" />
+      <Field label="АБС банка плательщика" value="Банковская система обрабатывает поручение. Здесь возможны проверки комплаенса и ручной разбор." />
+      <Field label="BISS · межбанковские расчёты" value="Между банками проходит расчёт. Симуляция показывает общий статус у плательщика." />
+      <Field label="Банк получателя" value="Данные о зачислении недоступны. Получатель может проверить свою выписку." />
+    </View>
+  );
+}
+
 function DraftCard({
-  initial, visible, onOpen, onStage, onStatusQuestion,
+  draft, visible, onOpen, onStage, onStatusQuestion, sending,
 }: {
-  initial: Draft;
+  draft: Draft;
   visible: boolean;
   onOpen: OpenDocument;
   onStage: (draft: Draft) => void;
   onStatusQuestion: (draft: Draft) => void;
+  sending: boolean;
 }) {
-  const [draft, setDraft] = useState(initial);
   const [challenge, setChallenge] = useState<Challenge>();
   const [code, setCode] = useState('');
   const [pending, setPending] = useState(false);
   const [uncertain, setUncertain] = useState(false);
   const [error, setError] = useState('');
-  const [seenAccepted, setSeenAccepted] = useState(initial.stage === 'accepted' || initial.stage === 'executed');
   const busy = useRef(false);
   const revision = useRef(0);
   const stageCallback = useRef(onStage);
   stageCallback.current = onStage;
 
-  function apply(next: Draft) {
-    setDraft(next);
-    stageCallback.current(next);
-    if (next.stage === 'accepted' || next.stage === 'executed') setSeenAccepted(true);
-    if (next.stage !== 'awaiting_code') {
+  useEffect(() => {
+    if (draft.stage !== 'awaiting_code') {
       setChallenge(undefined);
       setCode('');
     }
-  }
+    if (draft.stage === 'cancelled') {
+      setUncertain(false);
+      setError('');
+    }
+  }, [draft.stage]);
 
   useEffect(() => {
     if (!visible || !['awaiting_confirmation', 'awaiting_code', 'accepted'].includes(draft.stage)) return;
@@ -508,12 +564,15 @@ function DraftCard({
         const next = await demoRequest<Draft>(draftPath(draft));
         if (!current || revision.current !== started) return;
         if (next.stage !== draft.stage || next.actions.join() !== draft.actions.join()) {
-          apply(next);
+          stageCallback.current(next);
           setError('');
         }
         setUncertain(false);
+        if (draft.stage === 'accepted') setError('');
       } catch (failure) {
-        if (current && revision.current === started && draft.stage === 'accepted') setError(errorMessage(failure));
+        if (current && revision.current === started && draft.stage === 'accepted') {
+          setError(`${errorMessage(failure)} Проверьте эту же карточку позже.`);
+        }
       } finally {
         reading = false;
       }
@@ -524,7 +583,7 @@ function DraftCard({
   }, [visible, draft]);
 
   async function act(action: 'signature-challenge' | 'confirm' | 'cancel' | 'refresh') {
-    if (busy.current) return;
+    if (busy.current || sending) return;
     busy.current = true;
     revision.current += 1;
     setPending(true);
@@ -535,18 +594,18 @@ function DraftCard({
       if (action === 'signature-challenge') {
         const result = await demoRequest<Challenge>(`${path}/${action}`, version);
         setChallenge(result);
-        apply({ ...draft, stage: 'awaiting_code', actions: ['confirm', 'cancel'] });
+        stageCallback.current({ ...draft, stage: 'awaiting_code', actions: ['confirm', 'cancel'] });
       } else {
         const body = action === 'confirm' && draft.actions.includes('confirm') ? { ...version, code } : version;
         const next = await demoRequest<Draft>(action === 'refresh' ? path : `${path}/${action}`, action === 'refresh' ? undefined : body);
-        apply(next);
+        stageCallback.current(next);
       }
       setUncertain(false);
     } catch (failure) {
       setError(errorMessage(failure));
       if (action !== 'refresh') {
         try {
-          apply(await demoRequest<Draft>(path));
+          stageCallback.current(await demoRequest<Draft>(path));
           setUncertain(false);
         } catch {
           setUncertain(true);
@@ -561,7 +620,8 @@ function DraftCard({
 
   const payment = draft.payment;
   const status = stages[draft.stage] ?? { heading: draft.stage, detail: '' };
-  const draftOpen = draft.stage === 'awaiting_confirmation' || draft.stage === 'awaiting_code';
+  const draftOpen = isOpenDraft(draft);
+  const declined = draft.stage === 'declined';
   return (
     <>
       <Card>
@@ -573,10 +633,20 @@ function DraftCard({
           </View>
         </View>
         <Text style={s.bigAmount}>{money(payment.amount_cents)}</Text>
-        <View style={s.statusBox}>
-          <Text style={s.statusTitle} accessibilityLiveRegion="polite">{status.heading}{draft.bank_status ? ` · ${draft.bank_status}` : ''}</Text>
-          <Text style={s.small}>{status.detail}</Text>
-          <Field label="Источник статуса" value={status.source} />
+        <View style={[s.statusBox, declined && s.declineBox]}>
+          <Text style={[s.statusTitle, declined && s.errorText]} accessibilityLiveRegion="polite">
+            {status.heading}{draft.bank_status ? ` · ${draft.bank_status}` : ''}
+          </Text>
+          {declined && (
+            <>
+              <Field label="Причина отказа" value={draft.business_description ?? 'Банк не указал причину.'} />
+              <Text style={s.small}>Резерв снят, списания по поручению не было.</Text>
+            </>
+          )}
+          <Text style={s.small}>
+            {declined ? draft.payment_status?.next_step ?? status.detail : draft.payment_status?.message ?? status.detail}
+          </Text>
+          <Field label="Источник статуса" value={declined || !draft.payment_status ? status.source : undefined} />
           {draftOpen && <Text style={s.small}>Действует до {time(draft.expires_at)}</Text>}
         </View>
         <Field label="Назначение платежа" value={payment.purpose} />
@@ -591,31 +661,27 @@ function DraftCard({
         </View>
         <View style={s.requisites}>
           <Amount label="Доступно до платежа" cents={payment.balance_cents} />
-          <Amount label="Остаток после платежа" cents={payment.balance_cents - payment.amount_cents} />
+          <Amount label="Расчётный остаток при исполнении" cents={payment.balance_cents - payment.amount_cents} />
           <Amount label="Заданный резерв" cents={payment.reserve_cents} />
         </View>
         <Source id={payment.source_document_id} onOpen={onOpen} label="Открыть исходный платёж" />
-        {seenAccepted && (
-          <View style={s.timeline}>
-            <Field label="Этап 1" value="Принят банком · 17020" />
-            <Field label="Этап 2" value={draft.stage === 'executed' ? 'Исполнен в симуляции · 17041' : draft.stage === 'declined' ? 'Отклонён банком' : 'Ожидается исполнение'} />
-          </View>
-        )}
+        {['accepted', 'executed', 'declined'].includes(draft.stage) && <PaymentRoute />}
         {draft.document_id != null && <Field label="Банковский документ" value={`№ ${draft.document_id}`} />}
         {draft.document_id != null && ['awaiting_second_signature', 'accepted', 'executed', 'declined'].includes(draft.stage) && (
           <Source id={draft.document_id} onOpen={onOpen} label="Открыть новое поручение в документах" />
         )}
-        {(draft.stage === 'accepted' || draft.stage === 'executed') && (
-          <Action label={paymentStatusPrompt} icon="help-circle-outline" onPress={() => onStatusQuestion(draft)} />
+        {['accepted', 'executed', 'declined'].includes(draft.stage) && (
+          <Action label={declined ? paymentStatusPrompt : creditStatusPrompt} icon="help-circle-outline"
+            onPress={() => onStatusQuestion(draft)} disabled={sending} />
         )}
         {error ? <Text style={s.errorText} accessibilityRole="alert">{error}</Text> : null}
         {pending && <ActivityIndicator color={C.primary} accessibilityLabel="Обработка операции" />}
         {(uncertain || (error && draft.stage === 'accepted')) && (
-          <Action label="Проверить состояние" onPress={() => void act('refresh')} disabled={pending} icon="refresh-outline" />
+          <Action label="Проверить состояние" onPress={() => void act('refresh')} disabled={pending || sending} icon="refresh-outline" />
         )}
         {draft.actions.includes('request_signature') && !uncertain && (
           <Action label="Запросить учебный SMS-код" icon="shield-checkmark-outline" variant="primary"
-            onPress={() => void act('signature-challenge')} disabled={pending}
+            onPress={() => void act('signature-challenge')} disabled={pending || sending}
           />
         )}
         {draft.actions.includes('confirm') && !uncertain && (
@@ -637,20 +703,20 @@ function DraftCard({
               autoComplete="off"
               textContentType="none"
               autoCorrect={false}
-              editable={!pending}
+              editable={!pending && !sending}
               maxLength={4}
               secureTextEntry
             />
             <Action label="Подтвердить и отправить" variant="primary" icon="checkmark"
-              onPress={() => void act('confirm')} disabled={pending || code.length !== 4}
+              onPress={() => void act('confirm')} disabled={pending || sending || code.length !== 4}
             />
           </View>
         )}
         {draft.actions.includes('resume_confirmation') && !uncertain && (
-          <Action label="Продолжить отправку" icon="refresh-outline" variant="primary" onPress={() => void act('confirm')} disabled={pending} />
+          <Action label="Продолжить отправку" icon="refresh-outline" variant="primary" onPress={() => void act('confirm')} disabled={pending || sending} />
         )}
         {draft.actions.includes('cancel') && !uncertain && (
-          <Action label="Отменить карточку" onPress={() => void act('cancel')} disabled={pending} />
+          <Action label="Отменить карточку" onPress={() => void act('cancel')} disabled={pending || sending} />
         )}
       </Card>
       <TraceDetails id={draft.trace_id} onOpen={onOpen} stage={draft.stage} />
@@ -687,6 +753,16 @@ function Reply({
       )}
       {reply.state === 'forecast' && <ForecastCard data={data} onOpen={onOpen} />}
       {reply.state === 'recipient_conflict' && <ConflictCard data={data} onOpen={onOpen} />}
+      {reply.state === 'counterparty_check' && data.recipient && (
+        <Card tone="accent">
+          <Text style={s.cardTitle}>{data.recipient.name}</Text>
+          <Field label="УНП" value={data.recipient.unp} />
+          <Field label="Счёт получателя" value={data.recipient.account} />
+          <Field label="БИК" value={data.recipient.bic} />
+          <Field label="Банк" value={data.recipient.bank} />
+          <Field label="Источник" value="Справочник получателей этой организации" />
+        </Card>
+      )}
       {reply.state === 'insufficient_funds' && (
         <Card tone="warning">
           <Text style={s.cardTitle}>Платёж нарушит заданный резерв</Text>
@@ -704,7 +780,8 @@ function Reply({
         </Card>
       ))}
       {reply.state === 'incomplete_payment' && <Source id={data.source_document_id} onOpen={onOpen} />}
-      {reply.state === 'payment_status' && <Source id={data.payment_status?.document_id} onOpen={onOpen} />}
+      {reply.state === 'invalid_payment' && <Source id={reply.actions.find((action) => action.type === 'open_document')?.document_id} onOpen={onOpen} />}
+      {['payment_status', 'explanation'].includes(reply.state) && <Source id={data.payment_status?.document_id} onOpen={onOpen} />}
       {reply.state === 'explanation' && data.trace_id && data.facts && data.events && (
         <Audit data={{ trace_id: data.trace_id, facts: data.facts, events: data.events }} onOpen={onOpen} />
       )}
@@ -713,11 +790,11 @@ function Reply({
           onPress={() => onChoose(choice)} disabled={busy}
         />
       ))}
-      {active && reply.state === 'bank_error' && (
+      {active && reply.state === 'bank_error' && !data.options?.length && (
         <Action label="Повторить запрос" icon="refresh-outline" onPress={onRetry} disabled={busy} />
       )}
-      {data.draft ? (
-        <DraftCard key={data.draft.id} initial={updatedDraft ?? data.draft} visible={visible}
+      {data.draft && reply.state !== 'cancelled' ? (
+        <DraftCard key={data.draft.id} draft={updatedDraft ?? data.draft} visible={visible} sending={busy}
           onOpen={onOpen} onStage={onStage} onStatusQuestion={onStatusQuestion}
         />
       ) : reply.trace_id && reply.state !== 'explanation' ? <TraceDetails id={reply.trace_id} onOpen={onOpen} /> : null}
@@ -727,7 +804,18 @@ function Reply({
 
 const balancePrompt = 'Сколько сейчас на счёте?';
 const forecastPrompt = 'Хватит ли до конца месяца, если сегодня заплачу 850? Оставь 500';
-const paymentStatusPrompt = 'Деньги уже у получателя?';
+const paymentStatusPrompt = 'Какой статус платежа?';
+const creditStatusPrompt = 'Деньги уже у получателя?';
+const recipientCheckPrompt = 'Проверь контрагента по УНП';
+
+const paymentTerms = [
+  ['17020 · Принят банком', 'Банк плательщика принял подписанное поручение в обработку.'],
+  ['17041 · Исполнен', 'Исполнение подтверждено на стороне плательщика. Зачисление проверяет банк получателя.'],
+  ['УНП', 'Учётный номер плательщика. Помогает однозначно определить организацию или ИП.'],
+  ['БИК', 'Банковский идентификационный код. Используется, чтобы определить банк получателя.'],
+  ['Резерв', 'В прогнозе это сумма, которую вы хотите оставить на счёте. Банк отдельно резервирует средства по принятым поручениям.'],
+  ['Операционный день', 'Период, в который банк проводит операции текущей датой. Время приёма зависит от банка и вида платежа.'],
+];
 
 type Starter = {
   title: string;
@@ -767,6 +855,12 @@ const starters: Starter[] = [
     icon: 'analytics-outline',
     command: { message: forecastPrompt },
   },
+  {
+    title: 'Проверить контрагента',
+    subtitle: 'Сверить УНП и реквизиты в справочнике',
+    icon: 'business-outline',
+    command: { message: recipientCheckPrompt },
+  },
 ];
 
 async function submitCommand(command: ChatCommand, clientId: number) {
@@ -785,11 +879,17 @@ async function submitCommand(command: ChatCommand, clientId: number) {
     const reply = await demoRequest<Response>('/api/chat', { message, client_id: clientId });
     return { label: message.replace(recipient, display), reply };
   }
-  const reply = await demoRequest<Response>('/api/chat', { message: command.message, ...command.trace, client_id: clientId });
+  const reply = await demoRequest<Response>('/api/chat', {
+    message: command.message,
+    ...command.trace,
+    client_id: clientId,
+    draft_id: command.draft?.id,
+    draft_version: command.draft?.version,
+  });
   return { label: command.label ?? command.message, reply };
 }
 
-function PaymentChatSession({ visible, onClose, onOpenDocument, clientId }: ChatProps) {
+function PaymentChatSession({ visible, onClose, onOpenDocument, clientId, recipientCheckRequest }: ChatProps) {
   const [turns, setTurns] = useState<Turn[]>([]);
   const [restored, setRestored] = useState<Draft[]>([]);
   const [draftUpdates, setDraftUpdates] = useState<Record<string, Draft>>({});
@@ -801,6 +901,8 @@ function PaymentChatSession({ visible, onClose, onOpenDocument, clientId }: Chat
   const [failure, setFailure] = useState<{ message: string; command?: ChatCommand }>();
   const [lastCommand, setLastCommand] = useState<ChatCommand>();
   const [choicesExpanded, setChoicesExpanded] = useState(false);
+  const [termsExpanded, setTermsExpanded] = useState(false);
+  const handledRecipientCheck = useRef(0);
   const busy = useRef(false);
   const scroll = useRef<ComponentRef<typeof ScrollView>>(null);
   const shouldScroll = useRef(false);
@@ -835,11 +937,13 @@ function PaymentChatSession({ visible, onClose, onOpenDocument, clientId }: Chat
       const turn = await submitCommand(command, clientId);
       setTurns((previous) => [...previous, turn]);
       const { reply } = turn;
-      if (!['explanation', 'no_trace', 'confirmation_required', 'payment_status'].includes(reply.state)) {
-        setAwaiting(reply.state === 'clarification' && reply.can_continue && reply.trace_id && reply.version
+      if (reply.state === 'cancelled' && reply.data.draft) notifyStage(reply.data.draft);
+      if (!['explanation', 'no_trace', 'confirmation_required', 'payment_status', 'cancelled'].includes(reply.state)) {
+        setAwaiting(reply.can_continue && reply.trace_id && reply.version !== undefined
           ? { trace_id: reply.trace_id, version: reply.version } : undefined);
       }
-      setLastCommand(reply.state === 'bank_error' && 'message' in command ? { message: command.message } : command);
+      setLastCommand(reply.state === 'bank_error' && !reply.can_continue && 'message' in command
+        ? { message: command.message } : command);
     } catch (error) {
       const lostContext = 'trace' in command && command.trace &&
         error instanceof DemoApiError && [401, 404, 409].includes(error.status);
@@ -854,11 +958,18 @@ function PaymentChatSession({ visible, onClose, onOpenDocument, clientId }: Chat
     }
   }
 
+  useEffect(() => {
+    if (!visible || pendingLabel || recipientCheckRequest === handledRecipientCheck.current) return;
+    handledRecipientCheck.current = recipientCheckRequest;
+    setInput('');
+    void send({ message: recipientCheckPrompt });
+  }, [visible, pendingLabel, recipientCheckRequest]);
+
   function sendInput() {
     const message = input.trim();
     if (!message || busy.current) return;
     setInput('');
-    void send({ message, trace: awaiting });
+    void send({ message, trace: awaiting, draft: awaiting ? undefined : activeDraft });
   }
 
   function openDocument(id: number) {
@@ -868,15 +979,26 @@ function PaymentChatSession({ visible, onClose, onOpenDocument, clientId }: Chat
 
   function notifyStage(draft: Draft) {
     if (draft.stage === 'accepted' || draft.stage === 'executed') shouldScroll.current = true;
-    setDraftUpdates((current) => ({ ...current, [draft.id]: draft }));
+    setDraftUpdates((current) => current[draft.id]?.stage === 'cancelled' && draft.stage !== 'cancelled'
+      ? current
+      : { ...current, [draft.id]: draft });
   }
 
   function askPaymentStatus(draft: Draft) {
-    void send({ message: paymentStatusPrompt, trace: { trace_id: draft.trace_id, version: draft.version } });
+    void send({
+      message: draft.stage === 'declined' ? paymentStatusPrompt : creditStatusPrompt,
+      trace: { trace_id: draft.trace_id, version: draft.version },
+    });
   }
 
-  const originalDraftIds = new Set(turns.map((turn) => turn.reply.data.draft?.id));
+  const originalDrafts = turns
+    .filter((turn) => turn.reply.state !== 'cancelled')
+    .flatMap((turn) => turn.reply.data.draft ? [turn.reply.data.draft] : []);
+  const originalDraftIds = new Set(originalDrafts.map((draft) => draft.id));
   const recovered = restored.filter((draft) => !originalDraftIds.has(draft.id));
+  const activeDraft = [...recovered, ...originalDrafts].reverse()
+    .map((draft) => draftUpdates[draft.id] ?? draft)
+    .find(isOpenDraft);
   const suggested = clientId === primaryProfile ? starters : starters.filter((item) => !('sample' in item.command));
   const home = turns.length === 0 && !recovered.length && !pendingLabel;
 
@@ -929,7 +1051,7 @@ function PaymentChatSession({ visible, onClose, onOpenDocument, clientId }: Chat
             {recovered.length > 0 && <Text style={s.actor}>Карточки этой сессии</Text>}
             {recovered.map((draft) => (
               <View key={draft.id} style={s.assistant}>
-                <DraftCard initial={draftUpdates[draft.id] ?? draft} visible={visible}
+                <DraftCard draft={draftUpdates[draft.id] ?? draft} visible={visible} sending={Boolean(pendingLabel)}
                   onOpen={openDocument} onStage={notifyStage} onStatusQuestion={askPaymentStatus}
                 />
               </View>
@@ -954,6 +1076,13 @@ function PaymentChatSession({ visible, onClose, onOpenDocument, clientId }: Chat
                   </Pressable>
                 ))}
               </View>
+            )}
+            <Action label="Термины платежей" icon={termsExpanded ? 'chevron-up' : 'information-circle-outline'}
+              onPress={() => setTermsExpanded((current) => !current)} expanded={termsExpanded} />
+            {termsExpanded && (
+              <Card>
+                {paymentTerms.map(([term, definition]) => <Field key={term} label={term} value={definition} />)}
+              </Card>
             )}
             {turns.map((turn, i) => {
               const activeChoice = turn.reply.trace_id === awaiting?.trace_id && turn.reply.version === awaiting?.version;
@@ -1015,6 +1144,7 @@ function PaymentChatSession({ visible, onClose, onOpenDocument, clientId }: Chat
                 )}
               </View>
             )}
+            {activeDraft && !awaiting && <Text style={s.small}>Открытая карточка · {activeDraft.payment.recipient_name}</Text>}
             <View style={s.composer}>
               <TextInput
                 ref={composer}
@@ -1132,6 +1262,7 @@ const s = StyleSheet.create({
   fieldValue: { fontFamily: Fonts.textMedium, color: colors.ink, fontSize: 13, lineHeight: 18 },
   requisites: { gap: 8, paddingTop: 9, borderTopColor: colors.line, borderTopWidth: 1 },
   statusBox: { backgroundColor: colors.mint, borderRadius: 10, padding: 10, gap: 3 },
+  declineBox: { backgroundColor: '#fcebed' },
   statusTitle: { fontFamily: Fonts.textSemiBold, color: colors.teal, fontSize: 14, lineHeight: 20 },
   action: {
     minHeight: 40, borderRadius: 10, paddingHorizontal: 10, paddingVertical: 7, gap: 7,

@@ -3,7 +3,7 @@
 from argparse import ArgumentParser
 from collections import defaultdict
 from contextlib import closing
-from datetime import datetime
+from datetime import date, datetime
 import hashlib
 import json
 import os
@@ -250,17 +250,81 @@ def import_archive(db: sqlite3.Connection, source: Path = DEFAULT_SOURCE) -> dic
     return report
 
 
+def seed_forecast_demo(db: sqlite3.Connection, *, today=None):
+    """Create an optional, separate profile with a marked synthetic monthly series."""
+    from . import bank
+
+    today = today or datetime.now(bank.MINSK).date()
+    client = 2000099001
+    name = "ИП Учебный прогноз (синтетическая история)"
+    unp = "299900001"
+    original = "BY00TSTX00000000000000000000"
+    account = _iban(original, "forecast_demo", client)
+    due_month = today.year * 12 + today.month - 1 + (today.day > 5)
+
+    def day_of_month(month_index):
+        year, month = divmod(month_index, 12)
+        return date(year, month + 1, 5)
+
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        existing = db.execute("SELECT payload FROM clients WHERE id=?", (client,)).fetchone()
+        if existing:
+            if json.loads(existing[0])["name"] != name:
+                raise ValueError("ID учебного профиля занят. Используйте отдельную базу для прогноза.")
+            first = date.fromisoformat(db.execute(
+                "SELECT doc_date FROM documents WHERE client_id=? ORDER BY id LIMIT 1", (client,),
+            ).fetchone()[0])
+            due_month = first.year * 12 + first.month - 1 + 3
+        else:
+            payload = {"id": client, "name": name, "unp": unp, "accounts": [account], "type": {"nameShort": "ИП"}}
+            db.execute("INSERT INTO clients VALUES (?, ?)", (client, _json(payload)))
+            db.execute("INSERT INTO accounts(client_id, number, balance_cents) VALUES (?, ?, ?)",
+                       (client, account, 200_000))
+            snapshot = {
+                "account": account, "amount_cents": 31_575,
+                "purpose": "Учебная серия: ежемесячная аренда",
+                "recipient_name": "ООО Учебная аренда", "recipient_unp": "299900002",
+                "recipient_account": _iban(original, "forecast_demo", "299900002"),
+                "recipient_bic": "TSTXBY2X",
+            }
+            for month_index in range(due_month - 3, due_month):
+                executed = day_of_month(month_index)
+                cursor = db.execute(
+                    "INSERT INTO documents(client_id, doc_type, status_id, doc_date, is_favorite, payload)"
+                    " VALUES (?, 'PAYDOCBY', 17041, ?, 0, '{}')",
+                    (client, executed.isoformat()),
+                )
+                document_id = cursor.lastrowid
+                attributes = bank.payment_attributes(snapshot, document_id, today=executed)
+                attributes.extend([
+                    {"enumName": "COMMON_COLUMNS_CUSTOMER_UNP", "value": unp},
+                    {"enumName": bank.RECEIVED, "value": executed.isoformat()},
+                    {"enumName": bank.EXECUTED, "value": executed.isoformat()},
+                ])
+                document = {
+                    "id": document_id, "docType": "PAYDOCBY", "serviceType": "MOBILE_CLIENT",
+                    "status": bank._status(17041, "Исполнен", "Success", "#21A038"),
+                    "attributes": attributes, "isFavorite": False,
+                }
+                db.execute("UPDATE documents SET payload=? WHERE id=?", (_json(document), document_id))
+    return {"client_id": client, "profile": name, "expected_date": day_of_month(due_month).isoformat()}
+
+
 def main():
     parser = ArgumentParser(description=__doc__)
     parser.add_argument("--db", type=Path, default=os.environ.get("VADAROD_DB", ".var/demo.sqlite3"),
                         help="Путь к локальной базе стенда")
     parser.add_argument("--source", type=Path, default=DEFAULT_SOURCE, help="Каталог пакета DOCX")
+    parser.add_argument("--forecast-demo", action="store_true", help="Добавить отдельный учебный профиль для прогноза")
     args = parser.parse_args()
     try:
         args.db.parent.mkdir(exist_ok=True, parents=True)
         with closing(sqlite3.connect(args.db, timeout=5)) as db:
             db.execute("PRAGMA foreign_keys = ON")
             report = import_archive(db, args.source)
+            if args.forecast_demo:
+                report["forecast_demo"] = seed_forecast_demo(db)
     except (OSError, ValueError, sqlite3.Error) as error:
         parser.exit(1, f"Ошибка импорта: {error}\n")
     print(_json(report))

@@ -9,8 +9,8 @@ from unittest.mock import patch
 from backend import chat
 from chat_stub import classify_message
 
-ACCOUNT = "BY00MOCK00000000000000000000"
-PAYEE = "BY00TEST00000000000000000000"
+ACCOUNT = "BY87MOCK00000000000000000001"
+PAYEE = "BY74TEST00000000000000000002"
 TODAY = date(2026, 12, 1)
 
 

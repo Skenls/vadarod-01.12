@@ -75,6 +75,13 @@ class BankTest(unittest.TestCase):
             bank.balance(self.db, 1, "BY00" + self.account[4:])
         self.assertEqual(error.exception.status, 400)
 
+    def test_payment_text_at_the_limit_and_oversized_recipient_name(self):
+        snapshot = {**self.snapshot, "purpose": "а" * 210, "recipient_name": "я" * 140}
+        bank.validate_payment_fields(snapshot)
+        with self.assertRaises(bank.BankError) as error:
+            bank.validate_payment_fields({**snapshot, "recipient_name": "я" * 141})
+        self.assertEqual(error.exception.code, "INVALID_RECIPIENT_NAME")
+
     def test_approval_is_required_and_fields_cannot_change(self):
         with self.assertRaises(bank.BankError) as error:
             bank.create(self.db, 1, self.create_body, self.create_key, authorization_id=self.authorization_id)

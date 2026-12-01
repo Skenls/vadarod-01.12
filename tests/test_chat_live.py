@@ -99,6 +99,18 @@ class LiveChatTests(unittest.TestCase):
         self.assertEqual(len(self.documents()), 6)
         self.assertEqual(self.balance(), INITIAL_BALANCE)
 
+    def test_counterparty_check_and_cancel_via_live_model(self):
+        question = self.chat("Проверь контрагента по УНП")
+        self.assertTrue(question["can_continue"], question)
+        checked = self.chat(self.p1["recipient_unp"], trace_id=question["trace_id"], version=question["version"])
+        self.assertEqual(checked["state"], "counterparty_check", checked)
+        self.assertEqual(checked["data"]["recipient"]["unp"], self.p1["recipient_unp"])
+        draft = self.chat(f"Повтори последний платёж {self.p1['recipient_unp']}")["data"]["draft"]
+        reply = self.chat("Нет, отмени.", draft_id=draft["id"], draft_version=draft["version"])
+        self.assertEqual(reply["state"], "cancelled", reply)
+        self.assertEqual(reply["data"]["draft"]["stage"], "cancelled")
+        self.assertEqual(len(self.documents()), 6)
+
     def test_find_history_and_empty_period_t4(self):
         result = self.chat(f"Найди платёж {self.p1['recipient_name']} с 12.11.2026 по 12.11.2026")
         self.assertEqual(result["state"], "transactions", result["message"])
@@ -110,6 +122,10 @@ class LiveChatTests(unittest.TestCase):
         empty = self.chat(f"Найди платёж {self.p1['recipient_name']} за 01.01.2000")
         self.assertEqual(empty["state"], "not_found")
         self.assertIn("период", empty["message"])
+        refined = self.chat("за ноябрь 2026", trace_id=empty["trace_id"], version=empty["version"])
+        self.assertEqual(refined["trace_id"], empty["trace_id"])
+        self.assertEqual(refined["state"], "transactions", refined)
+        self.assertEqual(refined["data"]["transactions"][0]["document_id"], self.p1["id"])
 
     def test_forecast_missing_and_known_expenses_t11_t12(self):
         expense, _, end = self.forecast_dates()

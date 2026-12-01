@@ -19,6 +19,8 @@ AMOUNT = "COMMON_COLUMNS_AMOUNT"
 DOC_DATE = "COMMON_COLUMNS_DOC_DATE"
 RECEIVED = "COMMON_COLUMNS_DATE_RECEIVED"
 EXECUTED = "COMMON_COLUMNS_DATE_EXECUTION"
+DECLINED_NAME = "Отклонен"
+DEMO_DECLINE_REASON = "Учебная проверка АБС не подтвердила реквизиты получателя."
 WRITABLE = frozenset({
     "PAYMENT_TYPE", "PAYMENT_URGENCY", "CHARGES_TYPE", DOC_DATE, "COMMON_COLUMNS_DOC_NUMBER",
     ACCOUNT, "COMMON_COLUMNS_CUSTOMER_CURRENCY_CODE", AMOUNT, "PAYMENT_PURPOSE",
@@ -27,6 +29,8 @@ WRITABLE = frozenset({
     "COMMON_COLUMNS_CONTRAGENT_BANK_COUNTRY_CODE",
 })
 REQUIRED = WRITABLE - {"CONTRAGENT_BANK_NAME"}
+MAX_PURPOSE_LENGTH = 210
+MAX_RECIPIENT_NAME_LENGTH = 140
 
 
 class BankError(Exception):
@@ -113,11 +117,15 @@ def _digest(value):
     return hashlib.sha256(_json(value).encode()).hexdigest()
 
 
-def _status(status_id, name, icon="InProgress", color="#F5A623"):
+def _status(status_id, name, icon="InProgress", color="#F5A623", *, business_description=None):
     return {
-        "id": status_id, "name": name, "businessDescription": None,
+        "id": status_id, "name": name, "businessDescription": business_description,
         "iconName": icon, "statusColor": color,
     }
+
+
+def is_declined(status):
+    return status.get("id") is None and status.get("name") == DECLINED_NAME
 
 
 def _amount(cents):
@@ -188,7 +196,7 @@ def _iso_date(value):
 
 
 def documents(db, client_id, *, doc_type=None, status_id=None, date_from=None, date_to=None,
-              is_favorite=None, limit=20, offset=0):
+              is_favorite=None, declined_only=False, limit=20, offset=0):
     profile(db, client_id)
     if not 1 <= limit <= 100 or offset < 0:
         raise BankError(400, "INVALID_PAGINATION", "Проверьте размер страницы и смещение.")
@@ -203,10 +211,11 @@ def documents(db, client_id, *, doc_type=None, status_id=None, date_from=None, d
            AND (? IS NULL OR doc_date >= ?)
            AND (? IS NULL OR doc_date <= ?)
            AND (? IS NULL OR is_favorite = ?)
+           AND (NOT ? OR (status_id IS NULL AND json_extract(payload, '$.status.name') = ?))
            ORDER BY doc_date DESC, id DESC
            LIMIT ? OFFSET ?""",
         (client_id, doc_type, doc_type, status_id, status_id, start, start, end, end,
-         is_favorite, is_favorite, limit, offset),
+         is_favorite, is_favorite, declined_only, DECLINED_NAME, limit, offset),
     )
     return [json.loads(row[0]) for row in rows]
 
@@ -239,24 +248,38 @@ def _assertion_digest(assertion):
     return hashlib.sha256(proof).hexdigest()
 
 
-def _validate_snapshot(db, client_id, snapshot):
+def validate_payment_fields(snapshot):
     amount = snapshot["amount_cents"]
     reserve = snapshot["reserve_cents"]
     if type(amount) is not int or not 0 < amount < 10**17 or type(reserve) is not int or reserve < 0:
         raise BankError(422, "INVALID_AMOUNT", "Проверьте сумму платежа и резерв.")
+    if not _valid_iban(snapshot["account"]):
+        raise BankError(422, "INVALID_PAYER_IBAN", "Проверьте IBAN счёта списания.")
+    if not _valid_iban(snapshot["recipient_account"]):
+        raise BankError(422, "INVALID_RECIPIENT_IBAN", "Уточните IBAN получателя в справочнике.")
+    unp, bic = snapshot["recipient_unp"], snapshot["recipient_bic"]
+    if not isinstance(unp, str) or re.fullmatch(r"[0-9]{9}", unp) is None:
+        raise BankError(422, "INVALID_RECIPIENT_UNP", "Проверьте УНП получателя в справочнике. Требуется 9 цифр.")
+    if not isinstance(bic, str) or re.fullmatch(r"[A-Z]{4}BY[A-Z0-9]{2}(?:[A-Z0-9]{3})?", bic) is None:
+        raise BankError(422, "INVALID_RECIPIENT_BIC", "Уточните БИК получателя в справочнике.")
+    purpose, name = snapshot["purpose"], snapshot["recipient_name"]
+    if not isinstance(purpose, str) or not purpose.strip():
+        raise BankError(422, "MISSING_PURPOSE", "Укажите назначение платежа.")
+    if len(purpose) > MAX_PURPOSE_LENGTH:
+        raise BankError(422, "PURPOSE_TOO_LONG", f"Сократите назначение платежа до {MAX_PURPOSE_LENGTH} символов.")
+    if not isinstance(name, str) or not name.strip() or len(name) > MAX_RECIPIENT_NAME_LENGTH:
+        raise BankError(422, "INVALID_RECIPIENT_NAME",
+                        f"Проверьте имя получателя в справочнике. Допустимо до {MAX_RECIPIENT_NAME_LENGTH} символов.")
+
+
+def _validate_snapshot(db, client_id, snapshot):
+    validate_payment_fields(snapshot)
+    amount, reserve = snapshot["amount_cents"], snapshot["reserve_cents"]
     available, revision = account_state(db, client_id, snapshot["account"])
     if revision != snapshot["balance_revision"]:
         raise BankError(409, "BALANCE_CHANGED", "Остаток изменился. Обновите карточку.")
     if available - amount < reserve:
         raise BankError(422, "INSUFFICIENT_FUNDS", "Средств с учётом резерва недостаточно.")
-    if not _valid_iban(snapshot["recipient_account"]):
-        raise BankError(422, "INVALID_RECIPIENT_IBAN", "Некорректный счёт получателя.")
-    if re.fullmatch(r"[0-9]{9}", snapshot["recipient_unp"]) is None:
-        raise BankError(422, "INVALID_RECIPIENT_UNP", "Некорректный УНП получателя.")
-    if re.fullmatch(r"[A-Z]{4}BY[A-Z0-9]{2}(?:[A-Z0-9]{3})?", snapshot["recipient_bic"]) is None:
-        raise BankError(422, "INVALID_RECIPIENT_BIC", "Некорректный БИК получателя.")
-    if not isinstance(snapshot["purpose"], str) or not snapshot["purpose"].strip():
-        raise BankError(422, "MISSING_PURPOSE", "Укажите назначение платежа.")
     candidates = counterparties(db, client_id, unp=snapshot["recipient_unp"])
     matches = [
         item for item in candidates
@@ -490,7 +513,7 @@ def settle(db, client_id, document_id, *, declined=False):
     _require_transaction(db)
     doc = document(db, client_id, document_id)
     status = doc["status"]
-    if status["id"] == 17041 and not declined or status["name"] == "Отклонен" and declined:
+    if status["id"] == 17041 and not declined or is_declined(status) and declined:
         return doc
     if status["id"] != 17020:
         raise BankError(409, "DOCUMENT_NOT_ACCEPTED", "Документ не ожидает банковского исполнения.")
@@ -502,7 +525,8 @@ def settle(db, client_id, document_id, *, declined=False):
     account, amount = reservation
     event_time = datetime.now(MINSK)
     if declined:
-        doc["status"] = _status(None, "Отклонен", "Error", "#C03D37")
+        doc["status"] = _status(None, DECLINED_NAME, "Error", "#C03D37",
+                                business_description=DEMO_DECLINE_REASON)
     else:
         db.execute(
             "INSERT INTO movements VALUES (?, ?, ?, ?, ?)",

@@ -28,6 +28,8 @@ export type DemoDocument = {
   id: number;
   status_id: number | null;
   status_name: string | null;
+  declined: boolean;
+  business_description: string | null;
   document_number: string | null;
   document_date: string | null;
   execution_date: string | null;

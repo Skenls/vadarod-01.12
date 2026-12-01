@@ -24,7 +24,8 @@ const money = new Intl.NumberFormat('ru-BY', {
   maximumFractionDigits: 2,
 });
 
-function statusColor(status: number | null) {
+function statusColor({ status_id: status, declined }: DemoDocument) {
+  if (declined) return C.error;
   if (status === 17041) return C.primary;
   if (status === 17010 || status === 17015 || status === 17020) return C.warning;
   return C.muted;
@@ -93,6 +94,7 @@ const BUSINESS_SERVICES: {
   sub: string;
   image: number;
   badge?: { label: string; color: string };
+  opensRecipientCheck?: boolean;
 }[] = [
   {
     title: 'Кредитные возможности',
@@ -102,9 +104,9 @@ const BUSINESS_SERVICES: {
   },
   {
     title: 'Проверка контрагента',
-    sub: 'Проверяйте, а не рискуйте',
+    sub: 'Сверьте УНП и реквизиты в чате',
     image: Images.serviceContragent,
-    badge: { label: 'Хит', color: C.warning },
+    opensRecipientCheck: true,
   },
   {
     title: 'Зарплатный проект',
@@ -571,29 +573,36 @@ function DocsTab({ sourceId, closeSource, openSource }: {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [retry, setRetry] = useState(0);
+  const listRequest = useRef(0);
+  const declinedOnly = filter === 'Отклонённые';
 
   const loadPage = async (offset: number) => {
+    const request = ++listRequest.current;
     setBusy(true);
     setError(null);
     try {
       const result = await demoRequest<{ documents: DemoDocument[]; next_offset: number | null }>(
-        `/api/documents?limit=20&offset=${offset}`,
+        `/api/documents?limit=20&offset=${offset}${declinedOnly ? '&declined=true' : ''}`,
       );
+      if (request !== listRequest.current) return;
       setDocuments((current) => offset === 0 ? result.documents : [
         ...current, ...result.documents.filter((item) => !current.some((doc) => doc.id === item.id)),
       ]);
       setNextOffset(result.next_offset);
     } catch (reason) {
-      setError(errorMessage(reason));
+      if (request === listRequest.current) setError(errorMessage(reason));
     } finally {
-      setBusy(false);
+      if (request === listRequest.current) setBusy(false);
     }
   };
 
   useEffect(() => {
     if (sourceId !== null) return;
+    setDocuments([]);
+    setNextOffset(0);
     void loadPage(0);
-  }, [sourceId]);
+    return () => { listRequest.current += 1; };
+  }, [sourceId, declinedOnly]);
 
   useEffect(() => {
     if (sourceId === null) return;
@@ -608,15 +617,16 @@ function DocsTab({ sourceId, closeSource, openSource }: {
   }, [sourceId, retry]);
 
   const list = documents.filter((doc) =>
-    filter === 'Все' || (filter === 'Исполненные' && doc.status_id === 17041) ||
+    filter === 'Все' || (declinedOnly && doc.declined) || (filter === 'Исполненные' && doc.status_id === 17041) ||
       (filter === 'На подпись' && (doc.status_id === 17010 || doc.status_id === 17015)),
   );
   const renderDocument = (doc: DemoDocument, detail = false) => (
     <>
       <View style={s.statusRow}>
-        <View style={[s.statusDot, { backgroundColor: statusColor(doc.status_id) }]} />
-        <Text style={[s.statusText, { color: statusColor(doc.status_id) }]}>{doc.status_name ?? 'Документ'}</Text>
+        <View style={[s.statusDot, { backgroundColor: statusColor(doc) }]} />
+        <Text style={[s.statusText, { color: statusColor(doc) }]}>{doc.declined ? 'Отклонён' : doc.status_name ?? 'Документ'}</Text>
       </View>
+      {doc.declined && doc.business_description && <Text style={{ color: C.error }}>{doc.business_description}</Text>}
       <Text style={s.docSum}>
         {doc.amount_cents == null ? '—' : money.format(doc.amount_cents / 100)}
         {doc.currency && <Text style={s.docSumCur}> {doc.currency}</Text>}
@@ -665,8 +675,8 @@ function DocsTab({ sourceId, closeSource, openSource }: {
         </>
       ) : (
         <>
-          <View style={s.chipsRow}>
-            {['Все', 'Исполненные', 'На подпись'].map((chip) => (
+          <View style={[s.chipsRow, { flexWrap: 'wrap' }]}>
+            {['Все', 'Исполненные', 'На подпись', 'Отклонённые'].map((chip) => (
               <Pressable
                 key={chip}
                 style={[s.chip, filter === chip && s.chipActive]}
@@ -733,7 +743,7 @@ function CreateTab() {
 }
 
 /* ---------- Продукты и сервисы (скриншоты 13.18.34, 13.18.40) ---------- */
-function ProductsTab() {
+function ProductsTab({ openRecipientCheck }: { openRecipientCheck: () => void }) {
   const insets = useSafeAreaInsets();
 
   return (
@@ -787,7 +797,10 @@ function ProductsTab() {
               <Text style={s.badgeText}>{svc.badge.label}</Text>
             </View>
           )}
-          <Pressable style={({ pressed }) => [s.serviceCard, pressed && s.pressed]}>
+          <Pressable style={({ pressed }) => [s.serviceCard, pressed && s.pressed]}
+            accessibilityRole={svc.opensRecipientCheck ? 'button' : undefined}
+            onPress={svc.opensRecipientCheck ? openRecipientCheck : undefined}
+          >
             <Image source={svc.image} style={s.serviceImg} contentFit="cover" />
             <View style={s.flex}>
               <Text style={s.serviceTitle} numberOfLines={1}>
@@ -892,6 +905,7 @@ export default function HomeScreen() {
   const [tab, setTab] = useState<Tab>('home');
   const [orgOpen, setOrgOpen] = useState(false);
   const [chatOpen, setChatOpen] = useState(false);
+  const [recipientCheckRequest, setRecipientCheckRequest] = useState(0);
   const [sourceId, setSourceId] = useState<number | null>(null);
   const [accounts, setAccounts] = useState<DemoAccount[] | null>(null);
   const [accountError, setAccountError] = useState<string | null>(null);
@@ -926,6 +940,7 @@ export default function HomeScreen() {
       setAccounts(null);
       setAccountError(null);
       setSourceId(null);
+      setRecipientCheckRequest(0);
       setSession(value);
       setTab('home');
       setOrgOpen(false);
@@ -987,7 +1002,10 @@ export default function HomeScreen() {
               )}
               {tab === 'docs' && <DocsTab sourceId={sourceId} closeSource={() => setSourceId(null)} openSource={openSource} />}
               {tab === 'create' && <CreateTab />}
-              {tab === 'products' && <ProductsTab />}
+              {tab === 'products' && <ProductsTab openRecipientCheck={() => {
+                setRecipientCheckRequest((current) => current + 1);
+                setChatOpen(true);
+              }} />}
               {tab === 'info' && (
                 <InfoTab
                   orgName={activeOrg.name}
@@ -1041,6 +1059,7 @@ export default function HomeScreen() {
               key={activeOrg.id}
               clientId={activeOrg.id}
               visible={chatOpen}
+              recipientCheckRequest={recipientCheckRequest}
               onClose={() => setChatOpen(false)}
               onOpenDocument={openSource}
             />
