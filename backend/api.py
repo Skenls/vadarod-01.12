@@ -1,6 +1,7 @@
 import asyncio
 from contextlib import asynccontextmanager, suppress
-from datetime import date
+from datetime import date, datetime
+from decimal import Decimal
 import hashlib
 import json
 import logging
@@ -9,11 +10,12 @@ from pathlib import Path
 import secrets
 import sqlite3
 from time import time
-from typing import Annotated
+from typing import Annotated, Literal
 from uuid import UUID, uuid4
 
 from fastapi import FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
@@ -24,6 +26,7 @@ from .storage import connection, encode, initialize
 COOKIE = "vadarod_demo"
 SESSION_LIFETIME = 8 * 60 * 60
 TRACE_LIFETIME = 10 * 60
+DEV_ORIGINS = {host: f"http://{host}:8081" for host in ("localhost", "127.0.0.1")}
 LOG = logging.getLogger(__name__)
 
 
@@ -33,9 +36,14 @@ class Input(BaseModel):
 
 class ChatInput(Input):
     message: Annotated[str, Field(min_length=1, max_length=2000)]
+    client_id: Annotated[int, Field(gt=0)] | None = None
     account: Annotated[str, Field(max_length=32)] | None = None
     trace_id: UUID | None = None
     version: Annotated[int, Field(ge=1)] | None = None
+
+
+class SessionInput(Input):
+    client_id: Annotated[int, Field(strict=True, gt=0, le=2**53 - 1)] | None = None
 
 
 class ChoiceInput(Input):
@@ -86,11 +94,54 @@ def explanation(db, row):
     }
 
 
+def demo_profile(profile):
+    return {
+        "id": profile["id"],
+        "name": profile["name"],
+        "unp": profile.get("unp"),
+        "is_ip": (profile.get("type") or {}).get("nameShort") == "ИП",
+    }
+
+
+def document_day(value):
+    if not value:
+        return None
+    try:
+        return date.fromisoformat(value[:10]).isoformat()
+    except ValueError:
+        return datetime.strptime(value[:10], "%d.%m.%Y").date().isoformat()
+
+
+def demo_document(doc):
+    attrs = {entry["enumName"]: entry["value"] for entry in doc["attributes"]}
+    amount = attrs.get(bank.AMOUNT)
+    status = doc.get("status") or {}
+    return {
+        "id": doc["id"],
+        "status_id": status.get("id"),
+        "status_name": status.get("name"),
+        "document_number": attrs.get("COMMON_COLUMNS_DOC_NUMBER"),
+        "document_date": document_day(attrs.get(bank.DOC_DATE)),
+        "execution_date": document_day(attrs.get(bank.EXECUTED)),
+        "amount_cents": int(Decimal(amount) * 100) if amount else None,
+        "currency": "BYN" if attrs.get("COMMON_COLUMNS_CUSTOMER_CURRENCY_CODE") == "933" else None,
+        "recipient_name": attrs.get("COMMON_COLUMNS_CONTRAGENT"),
+        "purpose": attrs.get("PAYMENT_PURPOSE"),
+        "payer_account": attrs.get(bank.ACCOUNT),
+        "recipient_account": attrs.get(bank.RECIPIENT_ACCOUNT),
+        "recipient_unp": attrs.get("COMMON_COLUMNS_CONTRAGENT_IDENTIFICATION_NUMBER"),
+        "recipient_bic": attrs.get("COMMON_COLUMNS_CONTRAGENT_BANK_BIC"),
+    }
+
+
 def create_app(path: Path | None = None, *, settle_delay=2.0):
     path = Path(path or os.environ.get("VADAROD_DB", ".var/demo.sqlite3"))
     client_id = int(os.environ.get("VADAROD_CLIENT_ID", "2000000020"))
     actor = int(os.environ.get("VADAROD_ACTOR_ID", "1001"))
-    model_url = os.environ.get("VADAROD_MODEL_URL")
+    model_base = os.environ.get("OPENAI_BASE_URL", "").rstrip("/")
+    model_url = f"{model_base}/chat/completions" if model_base else os.environ.get("VADAROD_MODEL_URL")
+    model_name = os.environ.get("OPENAI_MODEL") or "qwen3:4b"
+    model_key = os.environ.get("OPENAI_API_KEY") or None
     bank_token = os.environ.get("VADAROD_INTERNAL_BANK_TOKEN")
     otp_secret = secrets.token_bytes(32)
 
@@ -115,13 +166,22 @@ def create_app(path: Path | None = None, *, settle_delay=2.0):
 
     app = FastAPI(title="Платёж с проверкой · Симуляция", lifespan=lifespan,
                   docs_url=None, redoc_url=None)
+    app.add_middleware(
+        CORSMiddleware, allow_origins=list(DEV_ORIGINS.values()), allow_credentials=True,
+        allow_methods=["GET", "POST"], allow_headers=["Content-Type"],
+    )
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1", "testserver"])
 
     @app.middleware("http")
     async def protect_origin(request: Request, call_next):
         origin = request.headers.get("origin")
         same_origin = f"{request.url.scheme}://{request.headers.get('host')}"
-        if request.method not in {"GET", "HEAD", "OPTIONS"} and origin not in {None, same_origin}:
+        allowed_origins = {None, same_origin}
+        if request.url.scheme == "http" and (dev_origin := DEV_ORIGINS.get(request.url.hostname)):
+            allowed_origins.add(dev_origin)
+        if origin not in allowed_origins and (
+            request.url.path.startswith("/api/") or request.method not in {"GET", "HEAD", "OPTIONS"}
+        ):
             return JSONResponse({"detail": "Источник запроса не разрешён"}, status_code=403)
         response = await call_next(request)
         response.headers["Cache-Control"] = "no-store"
@@ -136,27 +196,83 @@ def create_app(path: Path | None = None, *, settle_delay=2.0):
         message = exc.message if exc.status < 500 else "Локальный банк временно недоступен"
         return JSONResponse({"code": exc.code, "detail": message}, status_code=exc.status)
 
-    def session_for(db, request, response=None):
-        token = request.cookies.get(COOKIE, "")
-        token_hash = hashlib.sha256(token.encode()).hexdigest()
+    def cookie_hash(request):
+        return hashlib.sha256(request.cookies.get(COOKIE, "").encode()).hexdigest()
+
+    def revoke_session(db, token_hash):
+        # Keep the draft and audit history linked to the revoked session.
+        db.execute("UPDATE demo_sessions SET expires_at=0 WHERE token_hash=?", (token_hash,))
+
+    def session_for(db, request, response=None, selected_client=None):
+        token_hash = cookie_hash(request)
         row = db.execute(
             "SELECT * FROM demo_sessions WHERE token_hash=? AND expires_at>?", (token_hash, time())
         ).fetchone()
-        if row:
+        if row and selected_client in {None, row["client_id"]}:
             return row["token_hash"], row["client_id"]
         if response is None:
             raise HTTPException(401, "Откройте сессию чата")
+        requested = selected_client if selected_client is not None else client_id
         try:
-            bank.profile(db, client_id)
+            bank.profile(db, requested)
         except bank.BankError as exc:
-            if exc.status == 404:
+            if exc.status == 404 and selected_client is None:
                 raise HTTPException(503, "Загрузите локальный банковский архив") from exc
             raise
+        if row:
+            revoke_session(db, token_hash)
         token = secrets.token_urlsafe(32)
         token_hash = hashlib.sha256(token.encode()).hexdigest()
-        db.execute("INSERT INTO demo_sessions VALUES (?, ?, ?)", (token_hash, client_id, time() + SESSION_LIFETIME))
-        response.set_cookie(COOKIE, token, httponly=True, samesite="strict", max_age=SESSION_LIFETIME)
-        return token_hash, client_id
+        db.execute("INSERT INTO demo_sessions VALUES (?, ?, ?)", (token_hash, requested, time() + SESSION_LIFETIME))
+        response.set_cookie(
+            COOKIE, token, httponly=True, samesite="strict", max_age=SESSION_LIFETIME,
+            secure=request.url.scheme == "https",
+        )
+        return token_hash, requested
+
+    def session_data(db, client):
+        profiles = [
+            demo_profile(json.loads(row["payload"]))
+            for row in db.execute("SELECT payload FROM clients ORDER BY id")
+        ]
+        return {"profile": demo_profile(bank.profile(db, client)), "profiles": profiles, "simulation": True}
+
+    @app.get("/api/session")
+    def read_session(request: Request):
+        with connection(path) as db:
+            _, client = session_for(db, request)
+            return session_data(db, client)
+
+    @app.post("/api/session")
+    def start_session(body: SessionInput, request: Request, response: Response):
+        with connection(path, write=True) as db:
+            _, client = session_for(db, request, response, selected_client=body.client_id)
+            return session_data(db, client)
+
+    @app.post("/api/session/logout")
+    def logout_session(request: Request, response: Response):
+        with connection(path, write=True) as db:
+            revoke_session(db, cookie_hash(request))
+        response.delete_cookie(COOKIE, httponly=True, samesite="strict", secure=request.url.scheme == "https")
+        return {"simulation": True}
+
+    @app.get("/api/accounts")
+    def list_accounts(request: Request):
+        with connection(path) as db:
+            _, client = session_for(db, request)
+            accounts = []
+            for number in bank.profile(db, client)["accounts"]:
+                try:
+                    balance, _ = bank.account_state(db, client, number)
+                except bank.BankError as exc:
+                    if exc.code not in {"ACCOUNT_NOT_FOUND", "INVALID_IBAN"}:
+                        raise
+                    balance = None
+                accounts.append({
+                    "number": number, "balance_cents": balance,
+                    "currency": "BYN" if balance is not None else None,
+                })
+            return {"accounts": accounts, "simulation": True}
 
     @app.get("/healthz")
     def health():
@@ -172,10 +288,10 @@ def create_app(path: Path | None = None, *, settle_delay=2.0):
                 if trace_id is not None or exc.status_code != 404:
                     raise
                 return {"trace_id": None, "state": "no_trace", "message": "Сначала задайте вопрос",
-                        "data": {}, "actions": []}
+                        "data": {}, "actions": [], "can_continue": False, "simulation": True}
             return {"trace_id": previous["trace_id"], "state": "explanation",
                     "message": "Расчёт и проверка по сохранённым данным",
-                    "data": previous, "actions": []}
+                    "data": previous, "actions": [], "can_continue": False, "simulation": True}
         previous = trace_row(db, session, trace_id) if trace_id else None
         context = None
         if previous is not None:
@@ -187,6 +303,7 @@ def create_app(path: Path | None = None, *, settle_delay=2.0):
         try:
             result = chat.handle_chat(
                 db, client, message, account=account, context=context, choice=choice, model_url=model_url,
+                model_name=model_name, model_key=model_key,
                 forecast_events={
                     row["account"]: json.loads(row["events"])
                     for row in db.execute("SELECT account, events FROM forecast_plans WHERE session=?", (session,))
@@ -233,14 +350,19 @@ def create_app(path: Path | None = None, *, settle_delay=2.0):
             payments.audit(db, current_id, "preview.ready", draft_id=draft_id)
             draft = payments.public_draft(payments.get_draft(db, session, draft_id))
             result.setdefault("data", {})["draft"] = draft
-        return {**result, "trace_id": current_id, "version": step, "simulation": True}
+        return {
+            **result, "trace_id": current_id, "version": step,
+            "can_continue": context_value is not None, "simulation": True,
+        }
 
     @app.post("/api/chat")
     def post_chat(body: ChatInput, request: Request, response: Response):
         if not body.message.strip():
             raise HTTPException(422, "Введите сообщение")
         with connection(path, write=True) as db:
-            session, client = session_for(db, request, response)
+            session, client = session_for(db, request, response if body.client_id is None else None)
+            if body.client_id is not None and client != body.client_id:
+                raise HTTPException(409, "Демо-профиль изменился. Обновите страницу")
             return run_chat(db, session, client, message=body.message, account=body.account,
                             trace_id=body.trace_id, version=body.version)
 
@@ -256,6 +378,15 @@ def create_app(path: Path | None = None, *, settle_delay=2.0):
         with connection(path) as db:
             session, _ = session_for(db, request)
             return explanation(db, trace_row(db, session, trace_id))
+
+    @app.get("/api/drafts")
+    def list_drafts(request: Request):
+        with connection(path) as db:
+            session, _ = session_for(db, request)
+            rows = db.execute(
+                "SELECT * FROM payment_drafts WHERE session=? ORDER BY rowid DESC LIMIT 20", (session,),
+            )
+            return {"drafts": [payments.public_draft(row) for row in rows], "simulation": True}
 
     @app.get("/api/drafts/{draft_id}")
     def read_draft(draft_id: UUID, request: Request):
@@ -391,9 +522,28 @@ def create_app(path: Path | None = None, *, settle_delay=2.0):
                 authorization_id=str(x_authorization_id),
             )
 
-    @app.get("/api/documents/{document_id}")
-    def source_document(document_id: int, request: Request):
+    @app.get("/api/documents")
+    def list_documents(
+        request: Request,
+        limit: Annotated[int, Query(ge=1, le=100)] = 20,
+        offset: Annotated[int, Query(ge=0, le=2**31 - 1)] = 0,
+    ):
         with connection(path) as db:
-            return bank.document(db, bank_client(db, request), document_id)
+            client = bank_client(db, request)
+            documents = bank.documents(db, client, limit=limit, offset=offset)
+            next_offset = offset + len(documents)
+            if len(documents) < limit or not bank.documents(db, client, limit=1, offset=next_offset):
+                next_offset = None
+            return {
+                "documents": [demo_document(item) for item in documents],
+                "next_offset": next_offset,
+                "simulation": True,
+            }
+
+    @app.get("/api/documents/{document_id}")
+    def source_document(document_id: int, request: Request, view: Annotated[Literal["demo"] | None, Query()] = None):
+        with connection(path) as db:
+            document = bank.document(db, bank_client(db, request), document_id)
+            return demo_document(document) if view == "demo" else document
 
     return app

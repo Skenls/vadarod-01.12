@@ -1,104 +1,43 @@
 import { Image } from 'expo-image';
 import { LinearGradient } from 'expo-linear-gradient';
-import { ComponentRef, ComponentType, ReactNode, useRef, useState } from 'react';
+import { ComponentRef, ComponentType, ReactNode, useEffect, useRef, useState } from 'react';
 import {
   Modal,
   Pressable,
   ScrollView,
   StyleSheet,
   Text,
-  TextInput,
   View,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import type { SvgProps } from 'react-native-svg';
+import { demoRequest, getDemoDocument, type DemoAccount, type DemoDocument, type DemoSession } from '../api/demo';
+import PaymentChat from '../components/PaymentChat';
 import { Images, SvgIcons } from '../assets/apkAssets';
 import { C, styles as s } from '../styles';
 
 type SvgIconComponent = ComponentType<SvgProps>;
 type Tab = 'home' | 'docs' | 'create' | 'products' | 'info';
 
-/* ---------- Демо-данные (синхронизированы со скриншотами СберБизнеса) ---------- */
-const ORGS = [
-  { id: 'ul', name: 'DEMO ЮРИДИЧЕСКОЕ ЛИЦО', short: 'DEMO ЮРИДИЧ...', isIp: false },
-  { id: 'ip', name: 'DEMO ИНДИВИДУАЛЬНЫЙ ПРЕДПРИНИМАТЕЛЬ', short: 'DEMO ИП...', isIp: true },
-];
+const money = new Intl.NumberFormat('ru-BY', {
+  minimumFractionDigits: 2,
+  maximumFractionDigits: 2,
+});
 
-const ACCOUNTS = [
-  {
-    id: '1',
-    name: 'крутой',
-    number: 'BY51 BPSB 3012 2222 2222 2933 2222',
-    sum: '200,00',
-    cur: 'BYN',
-    Bg: SvgIcons.CardBgByn,
-  },
-  {
-    id: '2',
-    name: 'Мой основной',
-    number: 'BY63 BPSB 3012 0000 0000 0643 0000',
-    sum: '3 000,00',
-    cur: 'RUB',
-    Bg: SvgIcons.CardBgRub,
-  },
-  {
-    id: '3',
-    name: 'Валютный',
-    number: 'BY42 BPSB 3012 0000 0000 0150 0000',
-    sum: '150,00',
-    cur: 'USD',
-    Bg: SvgIcons.CardBgUsd,
-  },
-];
+function statusColor(status: number | null) {
+  if (status === 17041) return C.primary;
+  if (status === 17010 || status === 17015 || status === 17020) return C.warning;
+  return C.muted;
+}
 
-const DOCS = [
-  {
-    id: '1',
-    status: 'Черновик',
-    filterKey: 'Черновик',
-    color: C.muted,
-    sum: '0,00',
-    cur: 'BYN',
-    title: 'ПЛАТЕЖНОЕ ПОРУЧЕНИЕ (BYN) ВНУТРИ РБ',
-  },
-  {
-    id: '2',
-    status: 'Черновик',
-    filterKey: 'Черновик',
-    color: C.muted,
-    sum: '0,00',
-    cur: 'BYN',
-    title: "ВЫПЛАТЫ ФИЗИЧЕСКИМ ЛИЦАМ (ПО ДОГОВОРУ С БАНКОМ)\nОАО 'СБЕР БАНК' Г.МИНСК",
-  },
-  {
-    id: '3',
-    status: 'Черновики',
-    filterKey: 'Черновик',
-    color: C.muted,
-    sum: '0,00',
-    cur: '',
-    title: 'ПЕРЕВОД НА КОРПОРАТИВНЫЕ КАРТЫ',
-    sub: 'На счет: BY83 BPSB 3012 8888 8888 0933 0000',
-  },
-  {
-    id: '4',
-    status: 'На подпись',
-    filterKey: 'На подпись',
-    color: C.warning,
-    sum: '25,00',
-    cur: 'BYN',
-    title: 'ВЫПЛАТЫ ФИЗИЧЕСКИМ ЛИЦАМ',
-  },
-  {
-    id: '5',
-    status: 'Исполнен',
-    filterKey: 'Исполненные',
-    color: C.primary,
-    sum: '10,00',
-    cur: 'BYN',
-    title: 'ПЕРЕВОД НА КОРПОРАТИВНЫЕ КАРТЫ',
-  },
-];
+function displayDate(value: string) {
+  const match = /^(\d{4})-(\d{2})-(\d{2})/.exec(value);
+  return match ? `${match[3]}.${match[2]}.${match[1]}` : value;
+}
+
+function errorMessage(error: unknown) {
+  return error instanceof Error ? error.message : 'Связь со стендом недоступна';
+}
 
 interface PaymentItem {
   Icon: SvgIconComponent;
@@ -381,9 +320,8 @@ function MainBottomBar({
 }
 
 /* ---------- Вход (скриншот 13.18.22) ---------- */
-function LoginScreen({ onEnter }: { onEnter: () => void }) {
+function LoginScreen({ onEnter, busy, error }: { onEnter: () => void; busy: boolean; error: string | null }) {
   const insets = useSafeAreaInsets();
-  const [hidden, setHidden] = useState(true);
   const [tab, setTab] = useState('login');
 
   return (
@@ -394,7 +332,7 @@ function LoginScreen({ onEnter }: { onEnter: () => void }) {
         bounces={false}
       >
         <View style={s.loginTopBar}>
-          <Pressable onPress={onEnter} accessibilityRole="button">
+          <Pressable onPress={onEnter} disabled={busy} accessibilityRole="button">
             <Text style={s.demoLink}>Демо</Text>
           </Pressable>
         </View>
@@ -405,46 +343,16 @@ function LoginScreen({ onEnter }: { onEnter: () => void }) {
 
         {tab === 'login' ? (
           <View style={s.loginContent}>
-            <View style={s.inputBox}>
-              <TextInput
-                style={s.input}
-                placeholder="Логин"
-                placeholderTextColor={C.muted}
-                autoCapitalize="none"
-              />
-            </View>
-            <View style={s.inputBox}>
-              <TextInput
-                style={s.input}
-                placeholder="Пароль"
-                placeholderTextColor={C.muted}
-                secureTextEntry={hidden}
-              />
-              <Pressable hitSlop={10} onPress={() => setHidden(!hidden)} accessibilityRole="button">
-                {hidden ? (
-                  <SvgIcons.EyeHideIcon width={22} height={22} color={C.muted} />
-                ) : (
-                  <SvgIcons.EyeShowIcon width={22} height={22} color={C.muted} />
-                )}
-              </Pressable>
-            </View>
-
             <Pressable
               style={({ pressed }) => [s.primaryButton, pressed && s.pressed]}
               onPress={onEnter}
+              disabled={busy}
               accessibilityRole="button"
             >
-              <Text style={s.primaryButtonText}>Войти</Text>
+              <Text style={s.primaryButtonText}>{busy ? 'Подключение…' : 'Войти в демо'}</Text>
             </Pressable>
 
-            <View style={s.loginLinks}>
-              <Text style={[s.link, s.center]}>Забыли логин или пароль?</Text>
-              <Text style={[s.link, s.center]}>Резервирование счета</Text>
-            </View>
-
-            <Pressable style={({ pressed }) => [s.secondaryButton, pressed && s.pressed]}>
-              <Text style={s.link}>Стать клиентом</Text>
-            </Pressable>
+            {error && <Text accessibilityRole="alert" style={{ color: C.error }}>{error}</Text>}
           </View>
         ) : (
           <View style={s.empty}>
@@ -479,12 +387,16 @@ function LoginScreen({ onEnter }: { onEnter: () => void }) {
 function HomeTab({
   orgShort,
   isIp,
+  accounts,
+  accountError,
   openOrg,
   openDocs,
   openCreate,
 }: {
   orgShort: string;
   isIp: boolean;
+  accounts: DemoAccount[] | null;
+  accountError: string | null;
   openOrg: () => void;
   openDocs: () => void;
   openCreate: () => void;
@@ -494,8 +406,7 @@ function HomeTab({
   const [pagerWidth, setPagerWidth] = useState(400);
   const [page, setPage] = useState(0);
   const [filter, setFilter] = useState('Все');
-  const activeAccount = ACCOUNTS[page] ?? ACCOUNTS[0];
-  const CardBg = activeAccount.Bg;
+  const CardBg = SvgIcons.CardBgByn;
 
   return (
     <ScrollView contentContainerStyle={s.scrollBottom} showsVerticalScrollIndicator={false}>
@@ -541,25 +452,29 @@ function HomeTab({
             setPage(Math.round(e.nativeEvent.contentOffset.x / Math.max(pagerWidth, 1)))
           }
         >
-          {ACCOUNTS.map((a) => (
-            <View key={a.id} style={[s.account, { width: pagerWidth }]}>
+          {!accounts?.length && (
+            <View style={[s.account, { width: pagerWidth }]}>
+              <Text style={s.accountTitle}>{accountError ?? (accounts ? 'Нет расчётных счетов' : 'Загружаем счета…')}</Text>
+            </View>
+          )}
+          {accounts?.map((a) => (
+            <View key={a.number} style={[s.account, { width: pagerWidth }]}>
               <Text style={s.accountTitle}>Текущий (расчетный) счет</Text>
-              <Text style={s.accountSub}>{a.name}</Text>
               <View style={s.accountNumRow}>
-                <Text style={s.accountNumber}>{a.number}</Text>
+                <Text style={s.accountNumber}>{a.number.match(/.{1,4}/g)?.join(' ')}</Text>
                 <SvgIcons.CopyIcon width={14} height={14} color={C.muted} />
               </View>
               <Text style={s.balance}>
-                {a.sum} <Text style={s.currency}>{a.cur}</Text>
+                {a.balance_cents == null ? '—' : money.format(a.balance_cents / 100)} <Text style={s.currency}>{a.currency}</Text>
               </Text>
               <View style={s.actions}>
                 <Pressable style={({ pressed }) => [s.actionTile, pressed && s.pressed]}>
                   <SvgIcons.ShareIcon width={22} height={22} color={C.text} />
                   <Text style={s.actionText}>Реквизиты</Text>
                 </Pressable>
-                <Pressable style={({ pressed }) => [s.actionTile, pressed && s.pressed]}>
+                <Pressable style={({ pressed }) => [s.actionTile, pressed && s.pressed]} onPress={openDocs} accessibilityRole="button">
                   <SvgIcons.ReferenceIcon width={22} height={22} color={C.text} />
-                  <Text style={s.actionText}>Выписка</Text>
+                  <Text style={s.actionText}>Документы</Text>
                 </Pressable>
               </View>
             </View>
@@ -568,15 +483,15 @@ function HomeTab({
 
         <View style={s.dotsWrap}>
           <View style={s.dotsPill}>
-            {ACCOUNTS.map((a, i) => (
+            {accounts?.map((a, i) => (
               <Pressable
-                key={a.id}
+                key={a.number}
                 onPress={() => {
                   setPage(i);
                   pagerRef.current?.scrollTo({ x: i * pagerWidth, animated: true });
                 }}
                 accessibilityRole="button"
-                accessibilityLabel={`Счет ${a.cur}`}
+                accessibilityLabel={`Счёт •${a.number.slice(-4)}`}
                 style={[s.dot, i === page && s.dotActive]}
               />
             ))}
@@ -584,12 +499,17 @@ function HomeTab({
         </View>
       </View>
 
+      {accountError && accounts?.length ? (
+        <View style={s.card}>
+          <Text accessibilityRole="alert" style={{ color: C.error }}>{accountError}</Text>
+        </View>
+      ) : null}
+
       <View style={s.quickRow}>
         <Pressable style={({ pressed }) => [s.quick, pressed && s.pressed]} onPress={openDocs}>
           <SvgIcons.ToSignIcon width={30} height={30} />
           <View style={s.flex}>
             <Text style={s.quickTitle}>На подпись</Text>
-            <Text style={s.muted}>Новых: 535</Text>
           </View>
         </Pressable>
         <Pressable style={({ pressed }) => [s.quick, pressed && s.pressed]}>
@@ -638,66 +558,143 @@ function HomeTab({
 }
 
 /* ---------- Документы (скриншот 13.18.30) ---------- */
-function DocsTab() {
+function DocsTab({ sourceId, closeSource, openSource }: {
+  sourceId: number | null;
+  closeSource: () => void;
+  openSource: (id: number) => void;
+}) {
   const insets = useSafeAreaInsets();
   const [filter, setFilter] = useState('Все');
-  const list = DOCS.filter((d) => filter === 'Все' || d.filterKey === filter);
+  const [documents, setDocuments] = useState<DemoDocument[]>([]);
+  const [source, setSource] = useState<DemoDocument | null>(null);
+  const [nextOffset, setNextOffset] = useState<number | null>(0);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [retry, setRetry] = useState(0);
+
+  const loadPage = async (offset: number) => {
+    setBusy(true);
+    setError(null);
+    try {
+      const result = await demoRequest<{ documents: DemoDocument[]; next_offset: number | null }>(
+        `/api/documents?limit=20&offset=${offset}`,
+      );
+      setDocuments((current) => offset === 0 ? result.documents : [
+        ...current, ...result.documents.filter((item) => !current.some((doc) => doc.id === item.id)),
+      ]);
+      setNextOffset(result.next_offset);
+    } catch (reason) {
+      setError(errorMessage(reason));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  useEffect(() => {
+    if (sourceId !== null) return;
+    void loadPage(0);
+  }, [sourceId]);
+
+  useEffect(() => {
+    if (sourceId === null) return;
+    let active = true;
+    setSource(null);
+    setError(null);
+    getDemoDocument(sourceId).then(
+      (document) => { if (active) setSource(document); },
+      (reason) => { if (active) setError(errorMessage(reason)); },
+    );
+    return () => { active = false; };
+  }, [sourceId, retry]);
+
+  const list = documents.filter((doc) =>
+    filter === 'Все' || (filter === 'Исполненные' && doc.status_id === 17041) ||
+      (filter === 'На подпись' && (doc.status_id === 17010 || doc.status_id === 17015)),
+  );
+  const renderDocument = (doc: DemoDocument, detail = false) => (
+    <>
+      <View style={s.statusRow}>
+        <View style={[s.statusDot, { backgroundColor: statusColor(doc.status_id) }]} />
+        <Text style={[s.statusText, { color: statusColor(doc.status_id) }]}>{doc.status_name ?? 'Документ'}</Text>
+      </View>
+      <Text style={s.docSum}>
+        {doc.amount_cents == null ? '—' : money.format(doc.amount_cents / 100)}
+        {doc.currency && <Text style={s.docSumCur}> {doc.currency}</Text>}
+      </Text>
+      <Text style={s.docTitle}>{doc.recipient_name ?? 'Платёжное поручение'}</Text>
+      {doc.document_date && <Text style={s.muted}>Дата документа {displayDate(doc.document_date)}</Text>}
+      {doc.execution_date && <Text style={s.muted}>Исполнен {displayDate(doc.execution_date)}</Text>}
+      {detail && (
+        <View style={{ marginTop: 16, gap: 8 }}>
+          {doc.purpose && <Text style={{ color: C.text }}>{doc.purpose}</Text>}
+          <Text style={s.muted}>Запись в архиве №{doc.id}</Text>
+          {doc.document_number && <Text style={s.muted}>Номер поручения {doc.document_number}</Text>}
+          {doc.payer_account && <Text selectable style={s.muted}>Счёт списания {doc.payer_account}</Text>}
+          {doc.recipient_account && <Text selectable style={s.muted}>Счёт получателя {doc.recipient_account}</Text>}
+          {doc.recipient_unp && <Text selectable style={s.muted}>УНП получателя {doc.recipient_unp}</Text>}
+          {doc.recipient_bic && <Text selectable style={s.muted}>БИК {doc.recipient_bic}</Text>}
+        </View>
+      )}
+    </>
+  );
 
   return (
-    <View style={s.flex}>
-      <ScrollView
-        contentContainerStyle={[s.scrollBottom, { paddingTop: Math.max(insets.top, 14) }]}
-        showsVerticalScrollIndicator={false}
-      >
-        <View style={s.topTitleRow}>
-          <Text style={s.screenTitle}>Статусы документов</Text>
-          <View style={s.topRightAction}>
-            <SvgIcons.FilterIcon width={22} height={22} color={C.primary} />
+    <ScrollView
+      contentContainerStyle={[s.scrollBottom, { paddingTop: Math.max(insets.top, 14) }]}
+      showsVerticalScrollIndicator={false}
+    >
+      <View style={s.topTitleRow}>
+        <Text accessibilityRole="header" style={s.screenTitle}>
+          {sourceId === null ? 'Статусы документов' : 'Платёжное поручение'}
+        </Text>
+      </View>
+      {sourceId !== null ? (
+        <>
+          <Pressable accessibilityRole="button" onPress={closeSource} style={s.card}>
+            <Text style={s.link}>К списку документов</Text>
+          </Pressable>
+          <View style={s.card}>
+            {source?.id === sourceId ? renderDocument(source, true) : !error && <Text style={s.muted}>Загружаем документ…</Text>}
           </View>
-        </View>
-
-        <View style={s.chipsRow}>
-          {['Все', 'Исполненные', 'На подпись'].map((chip) => {
-            const active = filter === chip;
-            return (
+          {error && (
+            <Pressable accessibilityRole="button" onPress={() => setRetry(retry + 1)} style={s.card}>
+              <Text accessibilityRole="alert" style={{ color: C.error }}>{error}</Text>
+              <Text style={s.link}>Повторить загрузку</Text>
+            </Pressable>
+          )}
+        </>
+      ) : (
+        <>
+          <View style={s.chipsRow}>
+            {['Все', 'Исполненные', 'На подпись'].map((chip) => (
               <Pressable
                 key={chip}
-                style={[s.chip, active && s.chipActive]}
+                style={[s.chip, filter === chip && s.chipActive]}
                 onPress={() => setFilter(chip)}
                 accessibilityRole="button"
+                accessibilityState={{ selected: filter === chip }}
               >
-                <Text style={[s.chipText, active && s.chipTextActive]}>{chip}</Text>
+                <Text style={[s.chipText, filter === chip && s.chipTextActive]}>{chip}</Text>
               </Pressable>
-            );
-          })}
-        </View>
-
-        <View style={s.datePillWrap}>
-          <View style={s.datePill}>
-            <Text style={s.datePillText}>01.12.2026</Text>
+            ))}
           </View>
-        </View>
-
-        {list.map((d) => (
-          <View key={d.id} style={s.card}>
-            <View style={s.statusRow}>
-              <View style={[s.statusDot, { backgroundColor: d.color }]} />
-              <Text style={[s.statusText, { color: d.color }]}>{d.status}</Text>
-            </View>
-            <Text style={s.docSum}>
-              {d.sum}
-              {!!d.cur && <Text style={s.docSumCur}> {d.cur}</Text>}
-            </Text>
-            <Text style={s.docTitle}>{d.title}</Text>
-            {!!d.sub && <Text style={[s.muted, { marginTop: 4 }]}>{d.sub}</Text>}
-          </View>
-        ))}
-      </ScrollView>
-
-      <Pressable style={({ pressed }) => [s.fab, pressed && s.pressed]} accessibilityLabel="Избранное">
-        <SvgIcons.StarDefaultIcon width={24} height={24} color={C.primary} />
-      </Pressable>
-    </View>
+          {list.map((doc) => (
+            <Pressable key={doc.id} style={s.card} accessibilityRole="button" onPress={() => openSource(doc.id)}>
+              {renderDocument(doc)}
+            </Pressable>
+          ))}
+          {!busy && !error && !list.length && nextOffset === null && (
+            <View style={s.card}><Text style={s.muted}>Документы не найдены</Text></View>
+          )}
+          {error && <View style={s.card}><Text accessibilityRole="alert" style={{ color: C.error }}>{error}</Text></View>}
+          {(busy || nextOffset !== null) && (
+            <Pressable accessibilityRole="button" disabled={busy} onPress={() => void loadPage(nextOffset ?? 0)} style={s.card}>
+              <Text style={s.link}>{busy ? 'Загружаем…' : error ? 'Повторить загрузку' : 'Показать ещё'}</Text>
+            </Pressable>
+          )}
+        </>
+      )}
+    </ScrollView>
   );
 }
 
@@ -889,128 +886,164 @@ function InfoTab({
 /* ---------- Корневой экран ---------- */
 export default function HomeScreen() {
   const insets = useSafeAreaInsets();
-  const [logged, setLogged] = useState(false);
+  const [session, setSession] = useState<DemoSession | null>(null);
+  const [busy, setBusy] = useState(true);
+  const [sessionError, setSessionError] = useState<string | null>(null);
   const [tab, setTab] = useState<Tab>('home');
-  const [orgIndex, setOrgIndex] = useState(0);
   const [orgOpen, setOrgOpen] = useState(false);
   const [chatOpen, setChatOpen] = useState(false);
+  const [sourceId, setSourceId] = useState<number | null>(null);
+  const [accounts, setAccounts] = useState<DemoAccount[] | null>(null);
+  const [accountError, setAccountError] = useState<string | null>(null);
+  const activeOrg = session?.profile;
 
-  const activeOrg = ORGS[orgIndex] ?? ORGS[0];
+  useEffect(() => {
+    let active = true;
+    demoRequest<DemoSession>('/api/session').then(
+      (value) => { if (active) setSession(value); },
+      () => undefined,
+    ).finally(() => { if (active) setBusy(false); });
+    return () => { active = false; };
+  }, []);
+
+  useEffect(() => {
+    if (!activeOrg || tab !== 'home' || chatOpen) return;
+    let active = true;
+    setAccountError(null);
+    demoRequest<{ accounts: DemoAccount[] }>('/api/accounts').then(
+      (value) => { if (active) setAccounts(value.accounts); },
+      (reason) => { if (active) setAccountError(errorMessage(reason)); },
+    );
+    return () => { active = false; };
+  }, [activeOrg, tab, chatOpen]);
+
+  const enter = async (clientId?: number) => {
+    if (busy) return;
+    setBusy(true);
+    setSessionError(null);
+    try {
+      const value = await demoRequest<DemoSession>('/api/session', clientId ? { client_id: clientId } : {});
+      setAccounts(null);
+      setAccountError(null);
+      setSourceId(null);
+      setSession(value);
+      setTab('home');
+      setOrgOpen(false);
+    } catch (reason) {
+      setSessionError(errorMessage(reason));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const logout = async () => {
+    if (busy) return;
+    setBusy(true);
+    setSessionError(null);
+    try {
+      await demoRequest('/api/session/logout', {});
+      setSession(null);
+      setChatOpen(false);
+    } catch (reason) {
+      setSessionError(errorMessage(reason));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const selectTab = (next: Tab) => {
+    setSourceId(null);
+    setTab(next);
+  };
+  const openSource = (id: number) => {
+    setSourceId(id);
+    setTab('docs');
+    setChatOpen(false);
+  };
 
   return (
     <View style={s.webRoot}>
       <View style={s.appFrame}>
-        {!logged ? (
-          <LoginScreen
-            onEnter={() => {
-              setTab('home');
-              setLogged(true);
-            }}
-          />
+        {!activeOrg ? (
+          <LoginScreen onEnter={() => void enter()} busy={busy} error={sessionError} />
         ) : (
           <View style={s.screen}>
             <AmbientBackground />
+            {sessionError && !orgOpen && (
+              <Text accessibilityRole="alert" style={{ color: C.error, padding: 12 }}>{sessionError}</Text>
+            )}
             <View style={s.flex}>
               {tab === 'home' && (
                 <HomeTab
-                  orgShort={activeOrg.short}
-                  isIp={activeOrg.isIp}
+                  key={activeOrg.id}
+                  orgShort={activeOrg.name}
+                  isIp={activeOrg.is_ip}
+                  accounts={accounts}
+                  accountError={accountError}
                   openOrg={() => setOrgOpen(true)}
-                  openDocs={() => setTab('docs')}
-                  openCreate={() => setTab('create')}
+                  openDocs={() => selectTab('docs')}
+                  openCreate={() => selectTab('create')}
                 />
               )}
-              {tab === 'docs' && <DocsTab />}
+              {tab === 'docs' && <DocsTab sourceId={sourceId} closeSource={() => setSourceId(null)} openSource={openSource} />}
               {tab === 'create' && <CreateTab />}
               {tab === 'products' && <ProductsTab />}
               {tab === 'info' && (
                 <InfoTab
                   orgName={activeOrg.name}
-                  isIp={activeOrg.isIp}
+                  isIp={activeOrg.is_ip}
                   openOrg={() => setOrgOpen(true)}
-                  logout={() => setLogged(false)}
+                  logout={() => void logout()}
                   openChat={() => setChatOpen(true)}
                 />
               )}
 
-              {tab === 'home' && (
-                <Pressable
-                  style={({ pressed }) => [s.fab, pressed && s.pressed]}
-                  onPress={() => setChatOpen(true)}
-                  accessibilityRole="button"
-                  accessibilityLabel="Открыть чат"
-                >
-                  <SvgIcons.ChatFabIcon width={24} height={24} color={C.primary} />
-                </Pressable>
-              )}
+              <Pressable
+                style={({ pressed }) => [s.fab, pressed && s.pressed]}
+                onPress={() => setChatOpen(true)}
+                accessibilityRole="button"
+                accessibilityLabel="Открыть чат"
+              >
+                <SvgIcons.ChatFabIcon width={24} height={24} color={C.primary} />
+              </Pressable>
             </View>
 
-            <MainBottomBar active={tab} onPress={setTab} />
+            <MainBottomBar active={tab} onPress={selectTab} />
 
-            {/* Выбор организации (скриншот 13.18.37) */}
-            <Modal
-              visible={orgOpen}
-              transparent
-              animationType="slide"
-              onRequestClose={() => setOrgOpen(false)}
-            >
-              <Pressable style={s.overlay} onPress={() => setOrgOpen(false)}>
-                <View style={[s.sheet, { paddingBottom: insets.bottom + 24 }]}>
+            <Modal visible={orgOpen} transparent animationType="slide" onRequestClose={() => setOrgOpen(false)}>
+              <View style={s.overlay}>
+                <Pressable style={StyleSheet.absoluteFill} onPress={() => setOrgOpen(false)} accessibilityLabel="Закрыть выбор организации" />
+                <View style={[s.sheet, { paddingBottom: insets.bottom + 24, maxHeight: '80%' }]}>
                   <View style={s.handle} />
                   <Text style={s.sheetTitle}>Выберите организацию</Text>
-                  {ORGS.map((item, idx) => (
-                    <Pressable
-                      key={item.id}
-                      style={({ pressed }) => [s.orgOptionRow, pressed && s.pressed]}
-                      onPress={() => {
-                        setOrgIndex(idx);
-                        setOrgOpen(false);
-                      }}
-                      accessibilityRole="button"
-                    >
-                      <OrgAvatar isIp={item.isIp} size={34} />
-                      <Text style={s.orgOptionText}>{item.name}</Text>
-                      {idx === orgIndex && <SvgIcons.CheckMarkIcon width={22} height={22} />}
-                    </Pressable>
-                  ))}
-                </View>
-              </Pressable>
-            </Modal>
-
-            {/* Чат с ИИ-ассистентом */}
-            <Modal
-              visible={chatOpen}
-              animationType="slide"
-              onRequestClose={() => setChatOpen(false)}
-            >
-              <View style={s.webRoot}>
-                <View style={s.appFrame}>
-                  <View style={[s.chatHeader, { paddingTop: Math.max(insets.top, 12) }]}>
-                    <View style={s.orgRow}>
+                  {sessionError && <Text accessibilityRole="alert" style={{ color: C.error }}>{sessionError}</Text>}
+                  <ScrollView keyboardShouldPersistTaps="handled">
+                    {session.profiles.map((item) => (
                       <Pressable
-                        style={s.chatBackBtn}
-                        onPress={() => setChatOpen(false)}
+                        key={item.id}
+                        style={({ pressed }) => [s.orgOptionRow, pressed && s.pressed]}
+                        onPress={() => item.id === activeOrg.id ? setOrgOpen(false) : void enter(item.id)}
+                        disabled={busy}
                         accessibilityRole="button"
-                        accessibilityLabel="Закрыть чат"
+                        accessibilityState={{ selected: item.id === activeOrg.id }}
                       >
-                        <SvgIcons.LeftArrowIcon width={22} height={22} color={C.white} />
+                        <OrgAvatar isIp={item.is_ip} size={34} />
+                        <Text style={s.orgOptionText}>{item.name}</Text>
+                        {item.id === activeOrg.id && <SvgIcons.CheckMarkIcon width={22} height={22} />}
                       </Pressable>
-                      <View style={s.flex}>
-                        <Text style={s.chatHeaderTitle}>Платёжный ассистент</Text>
-                        <Text style={s.chatHeaderSub}>СберБизнес · Платёж с проверкой</Text>
-                      </View>
-                    </View>
-                  </View>
-                  <View style={s.empty}>
-                    <SvgIcons.AiStarsIcon width={64} height={64} />
-                    <Text style={s.emptyTitle}>Чат с ассистентом скоро появится</Text>
-                    <Text style={[s.muted, s.center]}>
-                      Здесь будет повтор платежей, сверка реквизитов и прогноз остатка
-                    </Text>
-                  </View>
+                    ))}
+                  </ScrollView>
                 </View>
               </View>
             </Modal>
+
+            <PaymentChat
+              key={activeOrg.id}
+              clientId={activeOrg.id}
+              visible={chatOpen}
+              onClose={() => setChatOpen(false)}
+              onOpenDocument={openSource}
+            />
           </View>
         )}
       </View>

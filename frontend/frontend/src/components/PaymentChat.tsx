@@ -1,0 +1,1139 @@
+import { useEffect, useRef, useState, type ComponentRef, type ReactNode } from 'react';
+import {
+  ActivityIndicator,
+  KeyboardAvoidingView,
+  Modal,
+  Platform,
+  Pressable,
+  ScrollView,
+  StyleSheet,
+  Text,
+  TextInput,
+  View,
+} from 'react-native';
+import { Ionicons } from '@expo/vector-icons';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { DemoApiError, demoRequest, getDemoDocument } from '../api/demo';
+import { SvgIcons } from '../assets/apkAssets';
+import { C } from '../styles';
+import { Fonts } from '../theme/fonts';
+
+type OpenDocument = (id: number) => void;
+
+type ChatProps = {
+  visible: boolean;
+  onClose: () => void;
+  onOpenDocument: OpenDocument;
+  clientId: number;
+};
+
+type Trace = { trace_id: string; version: number };
+type Choice = { id: string; label: string };
+type Transaction = {
+  document_id: number;
+  execution_date: string | null;
+  amount_cents: number | null;
+  recipient_name: string | null;
+  purpose: string | null;
+};
+type Draft = {
+  id: string;
+  trace_id: string;
+  version: number;
+  stage: string;
+  expires_at: number;
+  bank_status: number | null;
+  document_id: number | null;
+  actions: string[];
+  payment: {
+    account: string;
+    amount_cents: number;
+    reserve_cents: number;
+    balance_cents: number;
+    payer_name: string;
+    payer_unp: string | null;
+    recipient_name: string;
+    recipient_unp: string;
+    recipient_account: string;
+    recipient_bic: string;
+    recipient_bank_name: string | null;
+    purpose: string;
+    source_document_id: number | null;
+  };
+};
+type Challenge = { code: string; expires_at: number };
+type Calculation = {
+  balance_cents?: number;
+  amount_cents?: number;
+  reserve_cents?: number;
+  after_cents?: number;
+};
+type ProjectionRow = {
+  date: string;
+  kind: string;
+  amount_cents: number;
+  balance_cents: number;
+  source: string;
+};
+type Forecast = {
+  today?: string;
+  horizon?: string | null;
+  horizon_balance_cents?: number;
+  base_horizon_balance_cents?: number;
+  minimum_balance_cents?: number;
+  baseline_zero_shortfall_cents?: number;
+  baseline_reserve_shortfall_cents?: number;
+  hold_link_unknown?: boolean;
+  zero_shortfall_cents?: number;
+  reserve_shortfall_cents?: number;
+  max_payment_cents?: number | null;
+  first_zero_shortfall_date?: string | null;
+  first_reserve_shortfall_date?: string | null;
+  calendar_status?: string;
+  events?: { date: string; amount_cents: number; source: string; kind?: string; document_id?: number }[];
+  trajectory?: ProjectionRow[];
+  conditional?: {
+    trajectory: ProjectionRow[];
+    minimum_balance_cents: number;
+    horizon_balance_cents: number;
+    first_zero_shortfall_date: string | null;
+    first_reserve_shortfall_date: string | null;
+  } | null;
+};
+type AuditEntry = Calculation & {
+  event?: string;
+  operation?: string;
+  at?: number;
+  status?: number;
+  http_status?: number;
+  code?: string;
+  source_document_id?: number;
+  document_id?: number;
+  execution_date?: string;
+  bank_status?: number;
+  account?: string;
+  observed_at?: string;
+  historical_account?: string;
+  directory?: { recipient_id: number; account: string }[];
+  model?: string;
+  horizon?: string;
+  horizon_balance_cents?: number;
+};
+type Explanation = { trace_id: string; facts: AuditEntry[]; events: AuditEntry[] };
+type ChatData = Calculation & Forecast & Partial<Explanation> & {
+  account?: string;
+  observed_at?: string;
+  options?: Choice[];
+  transactions?: Transaction[];
+  source_document_id?: number;
+  historical_account?: string;
+  directory?: { recipient_id: number; account: string }[];
+  bic_comparison?: string;
+  draft?: Draft;
+};
+type Response = {
+  trace_id: string | null;
+  version?: number;
+  state: string;
+  message: string;
+  data: ChatData;
+  can_continue?: boolean;
+  actions: { type: string; document_id?: number }[];
+};
+type Turn = { label: string; reply: Response };
+type ChatCommand =
+  | { message: string; trace?: Trace; label?: string }
+  | { choice: Choice; trace: Trace }
+  | { sample: number; label: string; intent: 'repeat' | 'find' | 'conflict' };
+
+const primaryProfile = 2000000020;
+const moneyFormat = new Intl.NumberFormat('ru-BY', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const dayFormat = new Intl.DateTimeFormat('ru-BY', { dateStyle: 'short', timeZone: 'Europe/Minsk' });
+const timeFormat = new Intl.DateTimeFormat('ru-BY', { hour: '2-digit', minute: '2-digit', timeZone: 'Europe/Minsk' });
+const momentFormat = new Intl.DateTimeFormat('ru-BY', { dateStyle: 'short', timeStyle: 'short', timeZone: 'Europe/Minsk' });
+const money = (cents: number) => `${moneyFormat.format(cents / 100)} BYN`;
+const day = (value: string) => dayFormat.format(new Date(value));
+const time = (value: number) => timeFormat.format(value * 1000);
+const errorMessage = (error: unknown) => error instanceof Error ? error.message : 'Запрос не выполнен. Попробуйте ещё раз.';
+const isSessionError = (error: unknown) => error instanceof DemoApiError && [401, 404].includes(error.status);
+const draftPath = (draft: Draft) => `/api/drafts/${draft.id}`;
+
+function Action({
+  label, onPress, icon, variant = 'subtle', disabled = false, expanded,
+}: {
+  label: string;
+  onPress: () => void;
+  icon?: keyof typeof Ionicons.glyphMap;
+  variant?: 'subtle' | 'primary' | 'outline';
+  disabled?: boolean;
+  expanded?: boolean;
+}) {
+  const color = variant === 'primary' ? C.white : colors.teal;
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityState={{ disabled, expanded }}
+      onPress={onPress}
+      disabled={disabled}
+      style={({ pressed }) => [s.action, s[variant], pressed && s.pressed, disabled && s.disabled]}
+    >
+      {icon && <Ionicons name={icon} size={16} color={color} accessible={false} />}
+      <Text style={[s.actionText, { color }]}>{label}</Text>
+    </Pressable>
+  );
+}
+
+function Card({ children, tone }: { children: ReactNode; tone?: 'warning' | 'accent' }) {
+  return <View style={[s.card, tone === 'warning' && s.warningCard, tone === 'accent' && s.accentCard]}>{children}</View>;
+}
+
+function Field({ label, value }: { label: string; value?: string | number | null }) {
+  if (value === undefined || value === null || value === '') return null;
+  return (
+    <View style={s.field}>
+      <Text style={s.small}>{label}</Text>
+      <Text style={s.fieldValue} selectable>{value}</Text>
+    </View>
+  );
+}
+
+function Amount({ label, cents }: { label: string; cents?: number }) {
+  if (cents === undefined) return null;
+  return <Field label={label} value={money(cents)} />;
+}
+
+function CalculationFields({ data }: { data: Calculation }) {
+  return (
+    <>
+      <Amount label="Доступно сейчас" cents={data.balance_cents} />
+      <Amount label="Сумма расхода" cents={data.amount_cents} />
+      <Amount label="После расхода" cents={data.after_cents} />
+      <Amount label="Заданный резерв" cents={data.reserve_cents} />
+    </>
+  );
+}
+
+function Source({ id, onOpen, label = 'Открыть в документах' }: { id?: number | null; onOpen: OpenDocument; label?: string }) {
+  if (id == null) return null;
+  return <Action label={label} icon="document-text-outline" onPress={() => onOpen(id)} />;
+}
+
+const forecastSources: Record<string, string> = {
+  user: 'План из чата',
+  user_expense: 'План из чата',
+  user_receipt: 'Ожидаемое поступление',
+  expected_receipt: 'Ожидаемое поступление',
+  assumed_repeat: 'Допущение по истории',
+  new_payment: 'Предполагаемая оплата',
+  balance: 'Доступный остаток',
+  bank_balance: 'Доступный остаток',
+};
+
+function forecastSource(kind: string | undefined, source: string) {
+  if (kind === 'opening') return 'Доступный остаток';
+  if (kind === 'new_payment') return 'Предполагаемая оплата';
+  if (kind === 'receipt') return 'Ожидаемое поступление';
+  return forecastSources[source] ?? 'Плановое списание';
+}
+
+function Trajectory({ rows }: { rows: ProjectionRow[] }) {
+  return (
+    <View style={s.timeline}>
+      {rows.map((row, i) => (
+        <View key={i} style={s.timelineRow}>
+          <View style={[s.timelineDot, row.balance_cents < 0 && s.dangerDot]} />
+          <View style={s.flex}>
+            <Text style={s.small}>{day(row.date)} · {forecastSource(row.kind, row.source)}</Text>
+            {row.kind !== 'opening' && (
+              <Text style={s.small}>{row.kind === 'receipt' ? '+' : '−'}{money(Math.abs(row.amount_cents))}</Text>
+            )}
+          </View>
+          <Text style={s.fieldValue}>{money(row.balance_cents)}</Text>
+        </View>
+      ))}
+    </View>
+  );
+}
+
+function ForecastCard({ data, onOpen }: { data: ChatData; onOpen: OpenDocument }) {
+  const calendarKnown = data.calendar_status ? data.calendar_status !== 'unavailable' : Boolean(data.events?.length);
+  return (
+    <Card tone="accent">
+      <Text style={s.cardTitle}>{data.horizon ? `Прогноз до ${day(data.horizon)}` : 'Прогноз остатка'}</Text>
+      {data.after_cents !== undefined && <Text style={s.bigAmount}>{money(data.after_cents)}</Text>}
+      <Text style={s.small}>Сразу после предполагаемого расхода</Text>
+      <Amount label="Доступно сейчас" cents={data.balance_cents} />
+      <Amount label="Предполагаемый расход" cents={data.amount_cents} />
+      <Amount label="Заданный резерв" cents={data.reserve_cents} />
+      {calendarKnown && (
+        <>
+          <Amount label="Остаток к концу периода" cents={data.base_horizon_balance_cents ?? data.horizon_balance_cents} />
+          <Amount label="Минимальный остаток" cents={data.minimum_balance_cents} />
+          <Amount label="Максимальный платёж при заданном резерве" cents={data.max_payment_cents ?? undefined} />
+          <Field label="Первая нехватка средств" value={data.first_zero_shortfall_date ? day(data.first_zero_shortfall_date) : undefined} />
+          <Field label="Первое нарушение резерва" value={data.first_reserve_shortfall_date ? day(data.first_reserve_shortfall_date) : undefined} />
+          <Amount label="Нехватка до нуля" cents={data.zero_shortfall_cents || undefined} />
+          <Amount label="Нехватка до резерва" cents={data.reserve_shortfall_cents || undefined} />
+          <Amount label="Нехватка до нуля без новой оплаты" cents={data.baseline_zero_shortfall_cents || undefined} />
+          <Amount label="Нехватка до резерва без новой оплаты" cents={data.baseline_reserve_shortfall_cents || undefined} />
+        </>
+      )}
+      {data.calendar_status === 'empty' && <Text style={s.small}>В заданном плане нет списаний на этот период.</Text>}
+      {data.hold_link_unknown && <Text style={s.small}>Связь между планом и текущими банковскими резервами неизвестна.</Text>}
+      {data.trajectory?.length ? <Trajectory rows={data.trajectory} /> : null}
+      {!calendarKnown && data.horizon && <Text style={s.small}>Для оценки всего периода добавьте даты и суммы будущих списаний.</Text>}
+      {data.conditional && (
+        <View style={s.conditional}>
+          <Text style={s.cardTitle}>С учётом допущений</Text>
+          <Amount label="Остаток к концу периода" cents={data.conditional.horizon_balance_cents} />
+          <Amount label="Минимальный остаток" cents={data.conditional.minimum_balance_cents} />
+          <Field
+            label="Первая нехватка средств"
+            value={data.conditional.first_zero_shortfall_date ? day(data.conditional.first_zero_shortfall_date) : undefined}
+          />
+          <Field
+            label="Первое нарушение резерва"
+            value={data.conditional.first_reserve_shortfall_date ? day(data.conditional.first_reserve_shortfall_date) : undefined}
+          />
+          <Trajectory rows={data.conditional.trajectory} />
+        </View>
+      )}
+      {data.events?.map((event, i) => (
+        <View key={i} style={s.event}>
+          <Field label={`${day(event.date)} · ${forecastSource(event.kind, event.source)}`} value={money(event.amount_cents)} />
+          <Source id={event.document_id} onOpen={onOpen} label="Открыть исходный платёж" />
+        </View>
+      ))}
+    </Card>
+  );
+}
+
+function ConflictCard({ data, onOpen }: { data: ChatData; onOpen: OpenDocument }) {
+  return (
+    <Card tone="warning">
+      <View style={s.inline}>
+        <Ionicons name="alert-circle-outline" size={22} color={colors.amber} accessible={false} />
+        <Text style={[s.cardTitle, s.flex]}>Повтор остановлен</Text>
+      </View>
+      <Field label={`Счёт в истории · документ № ${data.source_document_id}`} value={data.historical_account} />
+      {data.directory?.map((record) => (
+        <Field key={record.recipient_id} label={`Счёт в справочнике · запись № ${record.recipient_id}`} value={record.account} />
+      ))}
+      {!data.directory?.length && <Text style={s.small}>В справочнике нет подходящих записей.</Text>}
+      {data.bic_comparison === 'different' && <Text style={s.small}>БИК также различается.</Text>}
+      <Source id={data.source_document_id} onOpen={onOpen} />
+    </Card>
+  );
+}
+
+const operations: Record<string, string> = {
+  profile: 'Профиль клиента', documents: 'Исполненные документы', counterparties: 'Справочник получателей',
+  balance: 'Доступный остаток', create: 'POST · создание', patch: 'PATCH · заполнение',
+  sign: 'POST · подпись', settle: 'Исполнение',
+};
+const eventNames: Record<string, string> = {
+  'bank.call': 'Запрос к банку', 'bank.result': 'Ответ банка', 'history.selected': 'Выбран документ из истории',
+  'history.empty': 'В истории нет совпадений', 'history.incomplete': 'В документе не хватает реквизитов',
+  'recipient.conflict': 'Расхождение при сверке реквизитов', 'recipient.verified': 'УНП, счёт и БИК совпали',
+  'balance.read': 'Получен доступный остаток', 'payment.calculated': 'Рассчитан остаток после платежа',
+  'forecast.calculated': 'Рассчитан прогноз', 'preview.ready': 'Подготовлена карточка',
+  'signature.requested': 'Запрошен учебный код', 'confirm.recorded': 'Подтверждение сохранено',
+  'confirm.invalid_code': 'Учебный код отклонён', 'confirm.chat_denied': 'В чате запрошено подписание',
+  'confirm.rejected': 'Подтверждение отклонено', 'sign.accepted': 'Принят банком',
+  'payment.executed': 'Исполнен', 'payment.declined': 'Отклонён банком', 'draft.cancelled': 'Карточка отменена',
+  'input.invalid': 'Ввод требует исправления', 'intent.unknown': 'Запрос требует уточнения',
+  'intent.local_model': 'Намерение распознано локальной моделью', 'clarification.invalid_choice': 'Вариант недоступен',
+  'payment.missing_fields': 'Не заполнены обязательные поля', 'account.unavailable': 'Счёт недоступен',
+  'payment.ineligible_request': 'Команда требует уточнения', 'payment.unsupported_parameters': 'Неподдерживаемые параметры платежа',
+};
+
+function AuditRow({ entry, onOpen }: { entry: AuditEntry; onOpen: OpenDocument }) {
+  const status = entry.http_status ?? entry.status;
+  const doc = entry.document_id ?? entry.source_document_id;
+  return (
+    <View style={s.auditRow}>
+      <Text style={s.fieldValue}>{entry.event ? (eventNames[entry.event] ?? entry.event) : 'Ошибка запроса'}</Text>
+      <Text style={s.small}>
+        {[
+          entry.operation && (operations[entry.operation] ?? entry.operation),
+          entry.at && time(entry.at),
+          status && `HTTP ${status}`,
+          entry.bank_status && `Статус ${entry.bank_status}`,
+          doc && `Документ № ${doc}`,
+          entry.code,
+        ].filter(Boolean).join(' · ')}
+      </Text>
+      <Field label="Счёт" value={entry.account} />
+      <Field label="Исполнен" value={entry.execution_date ? day(entry.execution_date) : undefined} />
+      <Field label="Баланс получен" value={entry.observed_at ? momentFormat.format(new Date(entry.observed_at)) : undefined} />
+      <Field label="Счёт в истории" value={entry.historical_account} />
+      {entry.directory?.map((record) => <Field key={record.recipient_id} label={`Справочник · № ${record.recipient_id}`} value={record.account} />)}
+      {entry.after_cents !== undefined && entry.balance_cents !== undefined && entry.amount_cents !== undefined ? (
+        <Text style={s.small}>{money(entry.balance_cents)} − {money(entry.amount_cents)} = {money(entry.after_cents)}</Text>
+      ) : (
+        <Amount label={entry.event === 'history.selected' ? 'Сумма документа' : 'Доступно'} cents={entry.balance_cents ?? entry.amount_cents} />
+      )}
+      <Amount label="Заданный резерв" cents={entry.reserve_cents} />
+      <Amount label="К концу периода" cents={entry.horizon_balance_cents} />
+      {entry.event === 'history.selected' && <Source id={doc} onOpen={onOpen} />}
+    </View>
+  );
+}
+
+function Audit({ data, onOpen }: { data: Explanation; onOpen: OpenDocument }) {
+  const facts = data.facts.filter((fact) =>
+    fact.event !== 'bank.call' && (fact.event !== 'bank.result' || (fact.http_status ?? 200) >= 400));
+  return (
+    <Card>
+      <Text style={s.cardTitle}>Как получен результат</Text>
+      {facts.map((entry, i) => <AuditRow key={i} entry={entry} onOpen={onOpen} />)}
+      {data.events.length > 0 && (
+        <>
+          <Text style={s.cardTitle}>Журнал действий</Text>
+          {data.events.map((entry, i) => <AuditRow key={i} entry={entry} onOpen={onOpen} />)}
+        </>
+      )}
+      <Field label="ID запроса" value={data.trace_id} />
+    </Card>
+  );
+}
+
+function TraceDetails({
+  id, onOpen, stage,
+}: {
+  id: string;
+  onOpen: OpenDocument;
+  stage?: string;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const [data, setData] = useState<Explanation>();
+  const [error, setError] = useState('');
+  useEffect(() => {
+    if (!expanded) return;
+    let current = true;
+    demoRequest<Explanation>(`/api/traces/${id}`).then(
+      (trace) => { if (current) { setData(trace); setError(''); } },
+      (failure: unknown) => { if (current) setError(errorMessage(failure)); },
+    );
+    return () => { current = false; };
+  }, [expanded, id, stage]);
+  return (
+    <View style={s.details}>
+      <Action
+        label={expanded ? 'Свернуть объяснение' : 'Почему? · Журнал'}
+        icon={expanded ? 'chevron-up' : 'chevron-down'}
+        onPress={() => { setError(''); setExpanded(!expanded); }}
+        expanded={expanded}
+      />
+      {expanded && (error ? <Text style={s.errorText} accessibilityRole="alert">{error}</Text>
+        : data ? <Audit data={data} onOpen={onOpen} />
+        : <ActivityIndicator color={C.primary} accessibilityLabel="Загрузка объяснения" />)}
+    </View>
+  );
+}
+
+const stages: Record<string, { heading: string; detail: string }> = {
+  awaiting_confirmation: { heading: 'Ожидает подтверждения', detail: 'Проверьте реквизиты и запросите учебный SMS-код.' },
+  awaiting_code: { heading: 'Ожидает учебный код', detail: 'Код подтверждает эту версию карточки.' },
+  confirmed: { heading: 'Подтверждён', detail: 'Можно продолжить отправку по этой карточке.' },
+  created: { heading: 'Поручение создано', detail: 'Можно продолжить заполнение этого поручения.' },
+  filled: { heading: 'Поручение заполнено', detail: 'Можно продолжить подписание этого поручения.' },
+  accepted: { heading: 'Принят банком', detail: 'Симуляция проверяет исполнение операции.' },
+  executed: { heading: 'Исполнен', detail: 'Симуляция выполнила платёж.' },
+  declined: { heading: 'Отклонён банком', detail: 'Проверьте журнал и реквизиты.' },
+  cancelled: { heading: 'Отменён', detail: 'Локальная карточка закрыта.' },
+  stale: { heading: 'Карточку нужно обновить', detail: 'Повторите запрос для новой проверки остатка и реквизитов.' },
+  expired: { heading: 'Срок карточки истёк', detail: 'Начните новый запрос, чтобы подготовить новую карточку.' },
+};
+
+function DraftCard({
+  initial, visible, onOpen, onStage,
+}: {
+  initial: Draft;
+  visible: boolean;
+  onOpen: OpenDocument;
+  onStage: (draft: Draft) => void;
+}) {
+  const [draft, setDraft] = useState(initial);
+  const [challenge, setChallenge] = useState<Challenge>();
+  const [code, setCode] = useState('');
+  const [pending, setPending] = useState(false);
+  const [uncertain, setUncertain] = useState(false);
+  const [error, setError] = useState('');
+  const [seenAccepted, setSeenAccepted] = useState(initial.stage === 'accepted' || initial.stage === 'executed');
+  const busy = useRef(false);
+  const revision = useRef(0);
+  const stageCallback = useRef(onStage);
+  stageCallback.current = onStage;
+
+  function apply(next: Draft) {
+    setDraft(next);
+    stageCallback.current(next);
+    if (next.stage === 'accepted' || next.stage === 'executed') setSeenAccepted(true);
+    if (next.stage !== 'awaiting_code') {
+      setChallenge(undefined);
+      setCode('');
+    }
+  }
+
+  useEffect(() => {
+    if (!visible || !['awaiting_confirmation', 'awaiting_code', 'accepted'].includes(draft.stage)) return;
+    let current = true;
+    let reading = false;
+    async function readStatus() {
+      if (busy.current || reading) return;
+      reading = true;
+      const started = revision.current;
+      try {
+        const next = await demoRequest<Draft>(draftPath(draft));
+        if (!current || revision.current !== started) return;
+        if (next.stage !== draft.stage || next.actions.join() !== draft.actions.join()) {
+          apply(next);
+          setError('');
+        }
+        setUncertain(false);
+      } catch (failure) {
+        if (current && revision.current === started && draft.stage === 'accepted') setError(errorMessage(failure));
+      } finally {
+        reading = false;
+      }
+    }
+    void readStatus();
+    const id = setInterval(() => void readStatus(), draft.stage === 'accepted' ? 1000 : 5000);
+    return () => { current = false; clearInterval(id); };
+  }, [visible, draft]);
+
+  async function act(action: 'signature-challenge' | 'confirm' | 'cancel' | 'refresh') {
+    if (busy.current) return;
+    busy.current = true;
+    revision.current += 1;
+    setPending(true);
+    setError('');
+    const path = draftPath(draft);
+    const version = { version: draft.version };
+    try {
+      if (action === 'signature-challenge') {
+        const result = await demoRequest<Challenge>(`${path}/${action}`, version);
+        setChallenge(result);
+        apply({ ...draft, stage: 'awaiting_code', actions: ['confirm', 'cancel'] });
+      } else {
+        const body = action === 'confirm' && draft.actions.includes('confirm') ? { ...version, code } : version;
+        const next = await demoRequest<Draft>(action === 'refresh' ? path : `${path}/${action}`, action === 'refresh' ? undefined : body);
+        apply(next);
+      }
+      setUncertain(false);
+    } catch (failure) {
+      setError(errorMessage(failure));
+      if (action !== 'refresh') {
+        try {
+          apply(await demoRequest<Draft>(path));
+          setUncertain(false);
+        } catch {
+          setUncertain(true);
+        }
+      }
+    } finally {
+      if (action === 'confirm') setCode('');
+      busy.current = false;
+      setPending(false);
+    }
+  }
+
+  const payment = draft.payment;
+  const status = stages[draft.stage] ?? { heading: draft.stage, detail: '' };
+  const draftOpen = draft.stage === 'awaiting_confirmation' || draft.stage === 'awaiting_code';
+  return (
+    <>
+      <Card>
+        <View style={s.inline}>
+          <View style={s.cardIcon}><Ionicons name="receipt-outline" color={colors.teal} size={19} accessible={false} /></View>
+          <View style={s.flex}>
+            <Text style={s.small}>Карточка платежа · версия {draft.version}</Text>
+            <Text style={s.cardTitle}>{payment.recipient_name}</Text>
+          </View>
+        </View>
+        <Text style={s.bigAmount}>{money(payment.amount_cents)}</Text>
+        <View style={s.statusBox}>
+          <Text style={s.statusTitle} accessibilityLiveRegion="polite">{status.heading}{draft.bank_status ? ` · ${draft.bank_status}` : ''}</Text>
+          <Text style={s.small}>{status.detail}</Text>
+          {draftOpen && <Text style={s.small}>Действует до {time(draft.expires_at)}</Text>}
+        </View>
+        <Field label="Назначение платежа" value={payment.purpose} />
+        <View style={s.requisites}>
+          <Field label="Плательщик" value={payment.payer_name} />
+          <Field label="УНП плательщика" value={payment.payer_unp} />
+          <Field label="Счёт списания" value={payment.account} />
+          <Field label="УНП получателя" value={payment.recipient_unp} />
+          <Field label="Счёт получателя" value={payment.recipient_account} />
+          <Field label="БИК банка получателя" value={payment.recipient_bic} />
+          <Field label="Банк получателя" value={payment.recipient_bank_name} />
+        </View>
+        <View style={s.requisites}>
+          <Amount label="Доступно до платежа" cents={payment.balance_cents} />
+          <Amount label="Остаток после платежа" cents={payment.balance_cents - payment.amount_cents} />
+          <Amount label="Заданный резерв" cents={payment.reserve_cents} />
+        </View>
+        <Source id={payment.source_document_id} onOpen={onOpen} label="Открыть исходный платёж" />
+        {seenAccepted && (
+          <View style={s.timeline}>
+            <Field label="Этап 1" value="Принят банком · 17020" />
+            <Field label="Этап 2" value={draft.stage === 'executed' ? 'Исполнен · 17041' : draft.stage === 'declined' ? 'Отклонён банком' : 'Ожидается исполнение'} />
+          </View>
+        )}
+        {draft.document_id != null && <Field label="Банковский документ" value={`№ ${draft.document_id}`} />}
+        {draft.document_id != null && ['accepted', 'executed', 'declined'].includes(draft.stage) && (
+          <Source id={draft.document_id} onOpen={onOpen} label="Открыть новое поручение в документах" />
+        )}
+        {['accepted', 'executed', 'declined'].includes(draft.stage) && <Source id={draft.document_id} onOpen={onOpen} />}
+        {error ? <Text style={s.errorText} accessibilityRole="alert">{error}</Text> : null}
+        {pending && <ActivityIndicator color={C.primary} accessibilityLabel="Обработка операции" />}
+        {(uncertain || (error && draft.stage === 'accepted')) && (
+          <Action label="Проверить состояние" onPress={() => void act('refresh')} disabled={pending} icon="refresh-outline" />
+        )}
+        {draft.actions.includes('request_signature') && !uncertain && (
+          <Action label="Запросить учебный SMS-код" icon="shield-checkmark-outline" variant="primary"
+            onPress={() => void act('signature-challenge')} disabled={pending}
+          />
+        )}
+        {draft.actions.includes('confirm') && !uncertain && (
+          <View style={s.challenge}>
+            {challenge ? (
+              <>
+                <Text style={s.small}>Учебное SMS · действует до {time(challenge.expires_at)}</Text>
+                <Text style={s.challengeCode} selectable accessibilityLabel={`Учебный код ${challenge.code.split('').join(' ')}`}>{challenge.code}</Text>
+              </>
+            ) : <Text style={s.small}>Введите выданный код. После окончания его срока можно запросить новый.</Text>}
+            <TextInput
+              accessibilityLabel="Учебный SMS-код"
+              value={code}
+              onChangeText={(value) => setCode(value.replace(/[^0-9]/g, '').slice(0, 4))}
+              style={s.codeInput}
+              placeholder="4 цифры"
+              placeholderTextColor={colors.muted}
+              inputMode="numeric"
+              autoComplete="off"
+              textContentType="none"
+              autoCorrect={false}
+              editable={!pending}
+              maxLength={4}
+              secureTextEntry
+            />
+            <Action label="Подтвердить и отправить" variant="primary" icon="checkmark"
+              onPress={() => void act('confirm')} disabled={pending || code.length !== 4}
+            />
+          </View>
+        )}
+        {draft.actions.includes('resume_confirmation') && !uncertain && (
+          <Action label="Продолжить отправку" icon="refresh-outline" variant="primary" onPress={() => void act('confirm')} disabled={pending} />
+        )}
+        {draft.actions.includes('cancel') && !uncertain && (
+          <Action label="Отменить карточку" onPress={() => void act('cancel')} disabled={pending} />
+        )}
+      </Card>
+      <TraceDetails id={draft.trace_id} onOpen={onOpen} stage={draft.stage} />
+    </>
+  );
+}
+
+function Reply({
+  reply, active, updatedDraft, visible, onOpen, onStage, onChoose, busy, onRetry,
+}: {
+  reply: Response;
+  active: boolean;
+  updatedDraft?: Draft;
+  visible: boolean;
+  busy: boolean;
+  onOpen: OpenDocument;
+  onStage: (draft: Draft) => void;
+  onChoose: (choice: Choice) => void;
+  onRetry: () => void;
+}) {
+  const { data } = reply;
+  return (
+    <View style={s.assistant}>
+      <Text style={s.actor}>Ассистент</Text>
+      <View style={s.bubble}><Text style={s.body} accessibilityLiveRegion="polite">{reply.message}</Text></View>
+      {reply.state === 'balance' && (
+        <Card tone="accent">
+          <Text style={s.cardTitle}>Доступный остаток</Text>
+          {data.balance_cents !== undefined && <Text style={s.bigAmount}>{money(data.balance_cents)}</Text>}
+          <Field label="Расчётный счёт" value={data.account} />
+          <Field label="Получен из банка" value={data.observed_at ? momentFormat.format(new Date(data.observed_at)) : undefined} />
+        </Card>
+      )}
+      {reply.state === 'forecast' && <ForecastCard data={data} onOpen={onOpen} />}
+      {reply.state === 'recipient_conflict' && <ConflictCard data={data} onOpen={onOpen} />}
+      {reply.state === 'insufficient_funds' && (
+        <Card tone="warning">
+          <Text style={s.cardTitle}>Платёж нарушит заданный резерв</Text>
+          <CalculationFields data={data} />
+        </Card>
+      )}
+      {data.transactions?.map((tx) => (
+        <Card key={tx.document_id}>
+          <Text style={s.small}>Исполненный платёж · № {tx.document_id}</Text>
+          <Text style={s.cardTitle}>{tx.recipient_name ?? 'Получатель неизвестен'}</Text>
+          {tx.amount_cents != null && <Text style={s.bigAmount}>{money(tx.amount_cents)}</Text>}
+          <Field label="Дата исполнения" value={tx.execution_date ? day(tx.execution_date) : 'Не указана'} />
+          <Field label="Назначение" value={tx.purpose} />
+          <Source id={tx.document_id} onOpen={onOpen} />
+        </Card>
+      ))}
+      {reply.state === 'incomplete_payment' && <Source id={data.source_document_id} onOpen={onOpen} />}
+      {reply.state === 'explanation' && data.trace_id && data.facts && data.events && (
+        <Audit data={{ trace_id: data.trace_id, facts: data.facts, events: data.events }} onOpen={onOpen} />
+      )}
+      {active && data.options?.map((choice) => (
+        <Action key={choice.id} label={choice.label} icon="chevron-forward" variant="outline"
+          onPress={() => onChoose(choice)} disabled={busy}
+        />
+      ))}
+      {active && reply.state === 'bank_error' && (
+        <Action label="Повторить запрос" icon="refresh-outline" onPress={onRetry} disabled={busy} />
+      )}
+      {data.draft ? (
+        <DraftCard key={data.draft.id} initial={updatedDraft ?? data.draft} visible={visible} onOpen={onOpen} onStage={onStage} />
+      ) : reply.trace_id && reply.state !== 'explanation' ? <TraceDetails id={reply.trace_id} onOpen={onOpen} /> : null}
+    </View>
+  );
+}
+
+const balancePrompt = 'Сколько сейчас на счёте?';
+const forecastPrompt = 'Хватит ли до конца месяца, если сегодня заплачу 850? Оставь 500';
+
+type Starter = {
+  title: string;
+  subtitle: string;
+  icon: keyof typeof Ionicons.glyphMap;
+  command: ChatCommand;
+};
+
+const starters: Starter[] = [
+  {
+    title: 'Повторить платёж',
+    subtitle: 'Сверить реквизиты и подготовить 850 BYN',
+    icon: 'repeat-outline',
+    command: { sample: 20095193, label: 'Повторить платёж', intent: 'repeat' },
+  },
+  {
+    title: 'Проверить реквизиты',
+    subtitle: 'Посмотреть пример с расхождением счетов',
+    icon: 'shield-checkmark-outline',
+    command: { sample: 20095197, label: 'Проверить реквизиты', intent: 'conflict' },
+  },
+  {
+    title: 'Найти платёж',
+    subtitle: 'Открыть исходное поручение',
+    icon: 'search-outline',
+    command: { sample: 20095193, label: 'Найти платёж', intent: 'find' },
+  },
+  {
+    title: 'Узнать остаток',
+    subtitle: 'Проверить доступные средства',
+    icon: 'wallet-outline',
+    command: { message: balancePrompt },
+  },
+  {
+    title: 'Хватит ли после оплаты?',
+    subtitle: 'Оценить остаток и резерв',
+    icon: 'analytics-outline',
+    command: { message: forecastPrompt },
+  },
+];
+
+async function submitCommand(command: ChatCommand, clientId: number) {
+  if ('choice' in command) {
+    const reply = await demoRequest<Response>('/api/chat/choices', { ...command.trace, choice: command.choice.id });
+    return { label: command.choice.label, reply };
+  }
+  if ('sample' in command) {
+    const sample = await getDemoDocument(command.sample);
+    const recipient = sample.recipient_unp || sample.recipient_name;
+    if (!recipient) throw new Error('В примере не указан получатель. Введите запрос вручную.');
+    const display = sample.recipient_name || recipient;
+    const message = command.intent === 'find'
+      ? `Найди платёж ${recipient}${sample.execution_date ? ` от ${sample.execution_date.slice(0, 10)}` : ''}`
+      : `Повтори последний платёж ${recipient}${command.intent === 'repeat' ? ', но на 850 BYN. Оставь 500' : ''}`;
+    const reply = await demoRequest<Response>('/api/chat', { message, client_id: clientId });
+    return { label: message.replace(recipient, display), reply };
+  }
+  const reply = await demoRequest<Response>('/api/chat', { message: command.message, ...command.trace, client_id: clientId });
+  return { label: command.label ?? command.message, reply };
+}
+
+function PaymentChatSession({ visible, onClose, onOpenDocument, clientId }: ChatProps) {
+  const [turns, setTurns] = useState<Turn[]>([]);
+  const [restored, setRestored] = useState<Draft[]>([]);
+  const [draftUpdates, setDraftUpdates] = useState<Record<string, Draft>>({});
+  const [restoreError, setRestoreError] = useState('');
+  const [restoreAttempt, setRestoreAttempt] = useState(0);
+  const [input, setInput] = useState('');
+  const [awaiting, setAwaiting] = useState<Trace>();
+  const [pendingLabel, setPendingLabel] = useState('');
+  const [failure, setFailure] = useState<{ message: string; command?: ChatCommand }>();
+  const [lastCommand, setLastCommand] = useState<ChatCommand>();
+  const [choicesExpanded, setChoicesExpanded] = useState(false);
+  const busy = useRef(false);
+  const scroll = useRef<ComponentRef<typeof ScrollView>>(null);
+  const shouldScroll = useRef(false);
+  const composer = useRef<ComponentRef<typeof TextInput>>(null);
+  const insets = useSafeAreaInsets();
+
+  useEffect(() => {
+    if (!visible) return;
+    let current = true;
+    demoRequest<{ drafts: Draft[] }>('/api/drafts').then(
+      (data) => {
+        if (!current) return;
+        if (!busy.current && data.drafts.length > 0) shouldScroll.current = true;
+        setRestored([...data.drafts].reverse());
+        setRestoreError('');
+      },
+      (error: unknown) => {
+        if (!current) return;
+        if (!isSessionError(error)) setRestoreError(errorMessage(error));
+      },
+    );
+    return () => { current = false; };
+  }, [visible, restoreAttempt]);
+
+  async function send(command: ChatCommand) {
+    if (busy.current) return;
+    busy.current = true;
+    shouldScroll.current = true;
+    setFailure(undefined);
+    setPendingLabel('choice' in command ? command.choice.label : 'sample' in command ? command.label : command.message);
+    try {
+      const turn = await submitCommand(command, clientId);
+      setTurns((previous) => [...previous, turn]);
+      const { reply } = turn;
+      if (reply.state !== 'explanation' && reply.state !== 'no_trace' && reply.state !== 'confirmation_required') {
+        setAwaiting(reply.state === 'clarification' && reply.can_continue && reply.trace_id && reply.version
+          ? { trace_id: reply.trace_id, version: reply.version } : undefined);
+      }
+      setLastCommand(reply.state === 'bank_error' && 'message' in command ? { message: command.message } : command);
+    } catch (error) {
+      const lostContext = 'trace' in command && command.trace &&
+        error instanceof DemoApiError && [401, 404, 409].includes(error.status);
+      if (lostContext) {
+        setAwaiting(undefined);
+        if ('message' in command) setInput(command.message);
+      }
+      setFailure({ message: errorMessage(error), command: lostContext ? undefined : command });
+    } finally {
+      busy.current = false;
+      setPendingLabel('');
+    }
+  }
+
+  function sendInput() {
+    const message = input.trim();
+    if (!message || busy.current) return;
+    setInput('');
+    void send({ message, trace: awaiting });
+  }
+
+  function openDocument(id: number) {
+    onClose();
+    onOpenDocument(id);
+  }
+
+  function notifyStage(draft: Draft) {
+    if (draft.stage === 'accepted' || draft.stage === 'executed') shouldScroll.current = true;
+    setDraftUpdates((current) => ({ ...current, [draft.id]: draft }));
+  }
+
+  const originalDraftIds = new Set(turns.map((turn) => turn.reply.data.draft?.id));
+  const recovered = restored.filter((draft) => !originalDraftIds.has(draft.id));
+  const suggested = clientId === primaryProfile ? starters : starters.filter((item) => !('sample' in item.command));
+  const home = turns.length === 0 && !recovered.length && !pendingLabel;
+
+  return (
+    <Modal visible={visible} animationType="slide" onRequestClose={onClose}>
+      <View style={s.root}>
+        <KeyboardAvoidingView style={s.frame} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
+          <View style={[s.header, { paddingTop: Math.max(insets.top, 12) }]}>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Закрыть чат"
+              onPress={onClose}
+              style={({ pressed }) => [s.close, pressed && s.pressed]}
+            >
+              <Ionicons name="arrow-back" size={22} color={colors.ink} accessible={false} />
+            </Pressable>
+            <View style={s.flex}>
+              <Text style={s.headerTitle} accessibilityRole="header">Платёжный ассистент</Text>
+            </View>
+            <View style={s.simulation}>
+              <View style={s.statusDot} />
+              <Text style={s.simulationText}>Симуляция</Text>
+            </View>
+          </View>
+          <ScrollView
+            ref={scroll}
+            style={s.flex}
+            contentContainerStyle={s.thread}
+            keyboardShouldPersistTaps="handled"
+            onContentSizeChange={() => {
+              if (shouldScroll.current) {
+                scroll.current?.scrollToEnd({ animated: false });
+                shouldScroll.current = false;
+              }
+            }}
+          >
+            {home && (
+              <View style={s.hero}>
+                <View style={s.heroIcon}><SvgIcons.AiStarsIcon width={26} height={26} accessible={false} /></View>
+                <Text accessibilityRole="header" style={s.heroTitle}>Платёж с проверкой</Text>
+                <Text style={s.heroCopy}>Найдите платёж, сверьте реквизиты или узнайте, сколько останется на счёте после оплаты.</Text>
+              </View>
+            )}
+            {restoreError ? (
+              <Card tone="warning">
+                <Text style={s.errorText} accessibilityRole="alert">{restoreError}</Text>
+                <Action label="Восстановить карточки" onPress={() => { setRestoreError(''); setRestoreAttempt((current) => current + 1); }} icon="refresh-outline" />
+              </Card>
+            ) : null}
+            {recovered.length > 0 && <Text style={s.actor}>Карточки этой сессии</Text>}
+            {recovered.map((draft) => (
+              <View key={draft.id} style={s.assistant}>
+                <DraftCard initial={draftUpdates[draft.id] ?? draft} visible={visible} onOpen={openDocument} onStage={notifyStage} />
+              </View>
+            ))}
+            {(home || choicesExpanded) && (
+              <View style={s.starters}>
+                {suggested.map((item) => (
+                  <Pressable
+                    key={item.title}
+                    accessibilityRole="button"
+                    disabled={Boolean(pendingLabel)}
+                    accessibilityState={{ disabled: Boolean(pendingLabel) }}
+                    style={({ pressed }) => [s.starter, pressed && s.pressed, Boolean(pendingLabel) && s.disabled]}
+                    onPress={() => { setChoicesExpanded(false); void send(item.command); }}
+                  >
+                    <View style={s.starterIcon}><Ionicons name={item.icon} size={19} color={colors.teal} accessible={false} /></View>
+                    <View style={s.flex}>
+                      <Text style={s.starterTitle}>{item.title}</Text>
+                      <Text style={s.small}>{item.subtitle}</Text>
+                    </View>
+                    <Ionicons name="chevron-forward" size={17} color={colors.muted} accessible={false} />
+                  </Pressable>
+                ))}
+              </View>
+            )}
+            {turns.map((turn, i) => {
+              const activeChoice = turn.reply.trace_id === awaiting?.trace_id && turn.reply.version === awaiting?.version;
+              const latest = i === turns.length - 1;
+              return (
+                <View style={s.turn} key={i}>
+                  <View style={s.user}>
+                    <Text style={s.userActor}>Вы</Text>
+                    <Text style={s.userText}>{turn.label}</Text>
+                  </View>
+                  <Reply reply={turn.reply} active={turn.reply.data.options?.length ? activeChoice : latest} visible={visible}
+                    updatedDraft={turn.reply.data.draft ? draftUpdates[turn.reply.data.draft.id] : undefined}
+                    busy={Boolean(pendingLabel)} onOpen={openDocument} onStage={notifyStage}
+                    onChoose={(choice) => { if (awaiting) void send({ choice, trace: awaiting }); }}
+                    onRetry={() => { if (lastCommand) void send(lastCommand); }}
+                  />
+                </View>
+              );
+            })}
+            {pendingLabel ? (
+              <View style={s.turn}>
+                <View style={s.user}>
+                  <Text style={s.userActor}>Вы</Text>
+                  <Text style={s.userText}>{pendingLabel}</Text>
+                </View>
+                <View style={s.loading} accessibilityLiveRegion="polite">
+                  <ActivityIndicator size="small" color={C.primary} />
+                  <Text style={s.small}>Проверяю данные…</Text>
+                </View>
+              </View>
+            ) : null}
+            {failure && (
+              <Card tone="warning">
+                <Text style={s.errorText} accessibilityRole="alert">{failure.message}</Text>
+                {failure.command && <Action label="Повторить запрос" icon="refresh-outline" onPress={() => {
+                  if (failure.command) void send(failure.command);
+                }} />}
+              </Card>
+            )}
+          </ScrollView>
+          <View style={[s.composerArea, { paddingBottom: Math.max(insets.bottom, 14) }]}>
+            {(awaiting || !home) && (
+              <View style={s.composerTools}>
+                {!home && (
+                  <Action label={choicesExpanded ? 'Скрыть быстрые запросы' : 'Быстрые запросы'}
+                    icon={choicesExpanded ? 'chevron-up' : 'flash-outline'} expanded={choicesExpanded}
+                    onPress={() => {
+                      shouldScroll.current = false;
+                      setChoicesExpanded(!choicesExpanded);
+                      if (!choicesExpanded) scroll.current?.scrollTo({ y: 0, animated: true });
+                    }}
+                  />
+                )}
+                {awaiting && (
+                  <Action label="Начать новый запрос" icon="add-outline" disabled={Boolean(pendingLabel)}
+                    onPress={() => { setAwaiting(undefined); setInput(''); composer.current?.focus(); }}
+                  />
+                )}
+              </View>
+            )}
+            <View style={s.composer}>
+              <TextInput
+                ref={composer}
+                style={s.input}
+                accessibilityLabel="Сообщение ассистенту"
+                placeholder={awaiting ? 'Ответьте на уточнение' : 'Напишите запрос'}
+                placeholderTextColor={colors.muted}
+                value={input}
+                onChangeText={setInput}
+                onSubmitEditing={sendInput}
+                returnKeyType="send"
+                submitBehavior="submit"
+                maxLength={2000}
+                autoComplete="off"
+              />
+              <Pressable
+                accessibilityRole="button" accessibilityLabel="Отправить сообщение"
+                accessibilityState={{ disabled: !input.trim() || Boolean(pendingLabel) }}
+                onPress={sendInput} disabled={!input.trim() || Boolean(pendingLabel)}
+                style={({ pressed }) => [s.send, pressed && s.pressed, (!input.trim() || pendingLabel) && s.sendDisabled]}
+              >
+                <Ionicons name="arrow-up" size={23} color={C.white} accessible={false} />
+              </Pressable>
+            </View>
+          </View>
+        </KeyboardAvoidingView>
+      </View>
+    </Modal>
+  );
+}
+
+export default function PaymentChat(props: ChatProps) {
+  return <PaymentChatSession key={props.clientId} {...props} />;
+}
+
+const colors = {
+  ink: '#182b34',
+  teal: '#075e65',
+  muted: '#4d616b',
+  paper: '#f5f8fb',
+  surface: '#ffffff',
+  line: '#dce7ed',
+  mint: '#e7f4f2',
+  mintStrong: '#cde6e1',
+  amber: '#85521d',
+  amberPaper: '#fff8ed',
+  amberLine: '#ecd7ba',
+  danger: '#9e2740',
+};
+
+const s = StyleSheet.create({
+  root: { flex: 1, alignItems: 'center', backgroundColor: C.outerWebBg },
+  frame: {
+    width: '100%', maxWidth: 650, flex: 1, backgroundColor: colors.paper,
+    borderColor: colors.line, borderLeftWidth: Platform.OS === 'web' ? 1 : 0,
+    borderRightWidth: Platform.OS === 'web' ? 1 : 0,
+  },
+  flex: { flex: 1, minWidth: 0 },
+  header: {
+    minHeight: 65, paddingBottom: 12, paddingHorizontal: 15, backgroundColor: colors.surface,
+    borderBottomColor: colors.line, borderBottomWidth: 1, flexDirection: 'row', alignItems: 'center', gap: 10,
+  },
+  close: {
+    width: 44, height: 44, borderRadius: 13, backgroundColor: colors.paper, alignItems: 'center', justifyContent: 'center',
+  },
+  headerTitle: { fontFamily: Fonts.displaySemiBold, fontSize: 19, lineHeight: 23, color: colors.ink },
+  simulation: {
+    flexDirection: 'row', alignItems: 'center', gap: 6, backgroundColor: colors.mint,
+    paddingHorizontal: 10, paddingVertical: 6, borderRadius: 20,
+  },
+  statusDot: { height: 6, width: 6, borderRadius: 3, backgroundColor: colors.teal },
+  simulationText: { fontFamily: Fonts.textSemiBold, fontSize: 11, color: colors.teal },
+  thread: { padding: 18, paddingBottom: 24, gap: 17 },
+  hero: { paddingTop: 16, paddingBottom: 4, gap: 10 },
+  heroIcon: {
+    width: 48, height: 48, borderRadius: 15, borderColor: colors.mintStrong, borderWidth: 1, backgroundColor: colors.mint,
+    alignItems: 'center', justifyContent: 'center', marginBottom: 4,
+  },
+  heroTitle: { fontFamily: Fonts.displayBold, color: colors.ink, fontSize: 31, lineHeight: 35, letterSpacing: -0.5 },
+  heroCopy: { fontFamily: Fonts.textRegular, color: colors.muted, fontSize: 14, lineHeight: 21, maxWidth: 400 },
+  starters: { gap: 8 },
+  starter: {
+    backgroundColor: colors.surface, borderRadius: 13, borderColor: colors.line, borderWidth: 1, minHeight: 61,
+    padding: 10, flexDirection: 'row', alignItems: 'center', gap: 10,
+  },
+  starterIcon: {
+    width: 35, height: 35, borderRadius: 10, backgroundColor: colors.mint, alignItems: 'center', justifyContent: 'center',
+  },
+  starterTitle: { fontFamily: Fonts.textSemiBold, color: colors.ink, fontSize: 14, lineHeight: 19 },
+  turn: { gap: 14 },
+  user: {
+    alignSelf: 'flex-end', maxWidth: '89%', borderRadius: 15, borderBottomRightRadius: 4,
+    paddingHorizontal: 13, paddingVertical: 10, backgroundColor: colors.teal, gap: 2,
+  },
+  userActor: { fontFamily: Fonts.textMedium, fontSize: 11, color: '#b8e3dd' },
+  userText: { fontFamily: Fonts.textRegular, color: colors.surface, fontSize: 14, lineHeight: 20 },
+  assistant: { gap: 7 },
+  actor: { fontFamily: Fonts.textSemiBold, fontSize: 12, color: colors.teal, paddingLeft: 2 },
+  bubble: {
+    alignSelf: 'flex-start', maxWidth: '100%', backgroundColor: colors.surface,
+    borderColor: colors.line, borderWidth: 1, borderRadius: 14, borderTopLeftRadius: 4, padding: 12,
+  },
+  body: { fontFamily: Fonts.textRegular, color: colors.ink, fontSize: 14, lineHeight: 21 },
+  small: { fontFamily: Fonts.textRegular, color: colors.muted, fontSize: 12, lineHeight: 17 },
+  card: { backgroundColor: colors.surface, borderColor: colors.line, borderWidth: 1, borderRadius: 15, padding: 14, gap: 10 },
+  warningCard: { backgroundColor: colors.amberPaper, borderColor: colors.amberLine },
+  accentCard: { borderColor: colors.mintStrong },
+  cardTitle: { fontFamily: Fonts.textSemiBold, color: colors.ink, fontSize: 17, lineHeight: 23 },
+  bigAmount: { fontFamily: Fonts.displaySemiBold, color: colors.ink, fontSize: 30, lineHeight: 35, fontVariant: ['tabular-nums'] },
+  inline: { flexDirection: 'row', alignItems: 'center', gap: 9 },
+  cardIcon: {
+    width: 37, height: 37, borderRadius: 11, backgroundColor: colors.mint, alignItems: 'center', justifyContent: 'center',
+  },
+  field: { gap: 2 },
+  fieldValue: { fontFamily: Fonts.textMedium, color: colors.ink, fontSize: 13, lineHeight: 18 },
+  requisites: { gap: 8, paddingTop: 9, borderTopColor: colors.line, borderTopWidth: 1 },
+  statusBox: { backgroundColor: colors.mint, borderRadius: 10, padding: 10, gap: 3 },
+  statusTitle: { fontFamily: Fonts.textSemiBold, color: colors.teal, fontSize: 14, lineHeight: 20 },
+  action: {
+    minHeight: 40, borderRadius: 10, paddingHorizontal: 10, paddingVertical: 7, gap: 7,
+    alignSelf: 'flex-start', flexDirection: 'row', alignItems: 'center', maxWidth: '100%',
+  },
+  actionText: { fontFamily: Fonts.textSemiBold, fontSize: 13, lineHeight: 18, flexShrink: 1 },
+  primary: { backgroundColor: colors.teal },
+  subtle: { backgroundColor: colors.mint },
+  outline: { backgroundColor: colors.surface, borderWidth: 1, borderColor: colors.mintStrong },
+  pressed: { opacity: 0.72 },
+  disabled: { opacity: 0.48 },
+  challenge: { padding: 11, borderRadius: 11, backgroundColor: colors.paper, gap: 8 },
+  challengeCode: { fontFamily: Fonts.displaySemiBold, color: colors.ink, fontSize: 27, letterSpacing: 4 },
+  codeInput: {
+    backgroundColor: colors.surface, color: colors.ink, borderWidth: 1, borderColor: colors.line, borderRadius: 9,
+    minHeight: 44, padding: 10, fontFamily: Fonts.textMedium, fontSize: 17,
+  },
+  conditional: { gap: 8, padding: 11, borderRadius: 11, backgroundColor: colors.paper },
+  event: { gap: 4, borderTopWidth: 1, borderTopColor: colors.line, paddingTop: 8 },
+  timeline: { gap: 8, padding: 10, backgroundColor: colors.paper, borderRadius: 10 },
+  timelineRow: { flexDirection: 'row', gap: 8, alignItems: 'center' },
+  timelineDot: { width: 7, height: 7, borderRadius: 4, backgroundColor: colors.teal },
+  dangerDot: { backgroundColor: colors.danger },
+  details: { gap: 8 },
+  auditRow: { borderTopWidth: 1, borderTopColor: colors.line, paddingTop: 9, gap: 4 },
+  errorText: { fontFamily: Fonts.textMedium, color: colors.danger, fontSize: 13, lineHeight: 19 },
+  loading: { flexDirection: 'row', alignItems: 'center', gap: 8, alignSelf: 'flex-start', padding: 10 },
+  composerArea: {
+    backgroundColor: colors.surface, paddingHorizontal: 14, paddingTop: 9, gap: 7,
+    borderTopColor: colors.line, borderTopWidth: 1,
+  },
+  composerTools: { flexDirection: 'row', flexWrap: 'wrap', gap: 5 },
+  composer: {
+    minHeight: 52, borderRadius: 13, padding: 4, gap: 5, borderColor: colors.line, borderWidth: 1,
+    flexDirection: 'row', backgroundColor: colors.paper, alignItems: 'center',
+  },
+  input: { flex: 1, minHeight: 42, paddingHorizontal: 8, color: colors.ink, fontSize: 16, fontFamily: Fonts.textRegular },
+  send: { width: 43, height: 43, borderRadius: 10, backgroundColor: colors.teal, alignItems: 'center', justifyContent: 'center' },
+  sendDisabled: { backgroundColor: '#687e86' },
+});

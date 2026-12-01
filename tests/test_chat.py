@@ -138,7 +138,7 @@ class ChatTests(TestCase):
         class Handler(BaseHTTPRequestHandler):
             def do_POST(self):
                 payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-                requests.append((self.path, payload))
+                requests.append((self.path, payload, self.headers.get("Authorization")))
                 content = json.dumps({"intent": next(answers)})
                 response = json.dumps({"choices": [{"message": {"content": content}}]}).encode()
                 self.send_response(200)
@@ -154,7 +154,10 @@ class ChatTests(TestCase):
             worker.start()
             try:
                 url = f"http://127.0.0.1:{server.server_port}/v1/chat/completions"
-                read = self.message("Каков объём средств в моём распоряжении", account=ACCOUNT, model_url=url)
+                read = self.message(
+                    "Каков объём средств в моём распоряжении", account=ACCOUNT, model_url=url,
+                    model_name="local-test-model", model_key="local-test-token",
+                )
                 refused = self.message("Сделай всё как в прошлый раз", account=ACCOUNT, model_url=url)
                 self.message("Код 1234", account=ACCOUNT, model_url=url)
             finally:
@@ -165,4 +168,6 @@ class ChatTests(TestCase):
         self.assertNotIn("draft", refused)
         self.assertEqual(len(requests), 2)
         self.assertEqual(requests[0][0], "/v1/chat/completions")
+        self.assertEqual(requests[0][1]["model"], "local-test-model")
+        self.assertEqual(requests[0][2], "Bearer local-test-token")
         self.assertNotIn(ACCOUNT, str(requests))

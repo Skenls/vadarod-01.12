@@ -6,3 +6,6 @@ __pycache__/
 apk/
 node_modules/
 .playwright-mcp/
+.env
+.env.*
+!.env.example

@@ -6,6 +6,7 @@ from contextlib import closing
 from datetime import datetime
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import sqlite3
@@ -251,7 +252,8 @@ def import_archive(db: sqlite3.Connection, source: Path = DEFAULT_SOURCE) -> dic
 
 def main():
     parser = ArgumentParser(description=__doc__)
-    parser.add_argument("--db", type=Path, required=True, help="Путь к локальной базе стенда")
+    parser.add_argument("--db", type=Path, default=os.environ.get("VADAROD_DB", ".var/demo.sqlite3"),
+                        help="Путь к локальной базе стенда")
     parser.add_argument("--source", type=Path, default=DEFAULT_SOURCE, help="Каталог пакета DOCX")
     args = parser.parse_args()
     try:
