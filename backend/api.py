@@ -234,7 +234,8 @@ def create_app(path: Path | None = None, *, settle_delay=2.0):
                   docs_url=None, redoc_url=None)
     app.add_middleware(
         CORSMiddleware, allow_origins=list(DEV_ORIGINS.values()), allow_credentials=True,
-        allow_methods=["GET", "POST"], allow_headers=["Content-Type"],
+        allow_methods=["GET", "POST"], allow_headers=["Content-Type", "X-Demo-Session"],
+        expose_headers=["X-Demo-Session"],
     )
     trusted_hosts = ["localhost", "127.0.0.1", "testserver"] if local_ips_only else ["*"]
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=trusted_hosts)
@@ -271,7 +272,8 @@ def create_app(path: Path | None = None, *, settle_delay=2.0):
         return JSONResponse({"code": exc.code, "detail": message}, status_code=exc.status)
 
     def cookie_hash(request):
-        return hashlib.sha256(request.cookies.get(COOKIE, "").encode()).hexdigest()
+        token = request.cookies.get(COOKIE) or request.headers.get("x-demo-session") or ""
+        return hashlib.sha256(token.encode()).hexdigest()
 
     def revoke_session(db, token_hash):
         # Keep the draft and audit history linked to the revoked session.
@@ -302,6 +304,7 @@ def create_app(path: Path | None = None, *, settle_delay=2.0):
             COOKIE, token, httponly=True, samesite="strict", max_age=SESSION_LIFETIME,
             secure=request.url.scheme == "https",
         )
+        response.headers["X-Demo-Session"] = token
         return token_hash, requested
 
     def session_data(db, client):

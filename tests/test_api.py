@@ -55,6 +55,25 @@ class APIBoundaryTests(unittest.TestCase):
             self.assertEqual(open_web.get("/", headers={"Host": "203.0.113.1:8000"}).status_code, 200)
             self.assertEqual(open_web.get("/healthz", headers={"Host": "203.0.113.1:8000"}).status_code, 200)
 
+    def test_header_session_fallback_and_logout(self):
+        from contextlib import closing
+        import sqlite3
+        from backend.archive import import_archive
+
+        with closing(sqlite3.connect(self.path)) as db:
+            import_archive(db)
+        client = self.enterContext(TestClient(create_app(self.path)))
+        started = client.post("/api/session", json={})
+        self.assertEqual(started.status_code, 200)
+        token = started.headers.get("X-Demo-Session")
+        self.assertTrue(token)
+        client.cookies.clear()
+
+        self.assertEqual(client.get("/api/accounts").status_code, 401)
+        self.assertEqual(client.get("/api/accounts", headers={"X-Demo-Session": token}).status_code, 200)
+        self.assertEqual(client.post("/api/session/logout", json={}, headers={"X-Demo-Session": token}).status_code, 200)
+        self.assertEqual(client.get("/api/accounts", headers={"X-Demo-Session": token}).status_code, 401)
+
 
 class ArchiveFlowTests(unittest.TestCase):
     def setUp(self):

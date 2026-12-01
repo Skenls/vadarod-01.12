@@ -77,19 +77,36 @@ function apiBaseUrl(): string {
   throw new DemoApiError(0, 'Укажите EXPO_PUBLIC_API_URL для подключения к симуляции');
 }
 
+let sessionToken: string | null = null;
+
 export async function demoRequest<T>(path: string, body?: unknown): Promise<T> {
   const url = `${apiBaseUrl()}${path}`;
   const isPost = body !== undefined;
+  const headers: Record<string, string> = {};
+  if (isPost) {
+    headers['Content-Type'] = 'application/json';
+  }
+  if (sessionToken) {
+    headers['X-Demo-Session'] = sessionToken;
+  }
   let response: Response;
   try {
     response = await fetch(url, {
       method: isPost ? 'POST' : 'GET',
       credentials: 'include',
-      headers: isPost ? { 'Content-Type': 'application/json' } : undefined,
+      headers: Object.keys(headers).length ? headers : undefined,
       body: isPost ? JSON.stringify(body) : undefined,
     });
   } catch {
     throw new DemoApiError(0, 'Локальный сервер недоступен. Проверьте подключение и повторите запрос');
+  }
+
+  const nextToken = response.headers.get('x-demo-session');
+  if (nextToken) {
+    sessionToken = nextToken;
+  }
+  if (path === '/api/session/logout' && response.ok) {
+    sessionToken = null;
   }
 
   const payload = await response.json().catch(() => undefined);
