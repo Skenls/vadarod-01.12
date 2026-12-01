@@ -3,3 +3,6 @@
 __pycache__/
 .pytest_cache/
 .var/
+apk/
+node_modules/
+.playwright-mcp/
