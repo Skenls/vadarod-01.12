@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32">
+  <defs>
+    <clipPath id="clip_1">
+      <path d="M0,0h32v32h-32z" />
+    </clipPath>
+  </defs>
+  <g clip-path="url(#clip_1)">
+    <path d="M16,16m-16,0a16,16 0,1 1,32 0a16,16 0,1 1,-32 0" fill="#dbe8ec" />
+    <path d="M19,13.521m-2,0a2,2 0,1 1,4 0a2,2 0,1 1,-4 0" fill="#107f8c" />
+    <path d="M19.429,18.808C19.429,18.808 20.478,19.793 22.478,19.793C24.478,19.793 25.312,18.808 25.312,18.808" fill="none" stroke="#107f8c" stroke-width="2" stroke-linecap="round" />
+    <path d="M26,14m-2,0a2,2 0,1 1,4 0a2,2 0,1 1,-4 0" fill="#107f8c" />
+  </g>
+</svg>
