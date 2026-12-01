@@ -10,9 +10,12 @@ COPY frontend/frontend/package.json frontend/frontend/package-lock.json ./
 RUN npm ci
 
 COPY frontend/frontend/ ./
+COPY docker/expo-entrypoint.sh /usr/local/bin/expo-entrypoint.sh
+RUN chmod +x /usr/local/bin/expo-entrypoint.sh
 
 ENV EXPO_NO_TELEMETRY=1
 
 EXPOSE 8081
 
+ENTRYPOINT ["/usr/local/bin/expo-entrypoint.sh"]
 CMD ["npx", "expo", "start", "--tunnel", "--port", "8081"]

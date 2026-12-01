@@ -43,11 +43,15 @@ services:
     build:
       context: .
       dockerfile: Dockerfile.expo
+    env_file:
+      - .env
     environment:
       EXPO_PUBLIC_API_URL: ${EXPO_PUBLIC_API_URL:-http://10.66.66.2:8000}
       EXPO_NO_TELEMETRY: "1"
     ports:
       - "8081:8081"
+    volumes:
+      - ${EXPO_HOME_DIR:-~/.expo}:/root/.expo
     stdin_open: true
     tty: true
     depends_on:
