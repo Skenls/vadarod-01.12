@@ -16,7 +16,8 @@ from . import bank
 from .storage import connection, encode
 
 PENDING = {"awaiting_confirmation", "awaiting_code"}
-APPROVED = {"confirmed", "created", "filled", "accepted", "executed", "declined"}
+APPROVED = {"confirmed", "created", "filled", "awaiting_second_signature", "accepted", "executed", "declined"}
+BANK_STATUS = {"awaiting_second_signature": 17015, "accepted": 17020, "executed": 17041}
 
 
 def audit(db, trace_id, event, version=1, **result):
@@ -55,9 +56,31 @@ def public_draft(row):
     return {
         "id": row["id"], "version": row["version"], "trace_id": row["trace_id"],
         "stage": stage, "expires_at": row["expires_at"], "simulation": True,
-        "bank_status": {"accepted": 17020, "executed": 17041}.get(stage),
+        "bank_status": BANK_STATUS.get(stage),
         "document_id": row["document_id"], "payment": json.loads(row["snapshot"]),
         "actions": actions,
+    }
+
+
+def status_summary(row):
+    draft = public_draft(row)
+    stage = draft["stage"]
+    source, message = {
+        "awaiting_second_signature": ("mock_sign", "Банк ожидает вторую подпись. Источник — ответ симулятора подписания."),
+        "accepted": ("mock_sign", "Платёж принят банком, исполнение ещё не подтверждено. "
+                     "Источник — ответ симулятора подписания. Данных о зачислении получателю нет."),
+        "executed": ("payer_document", "Платёж исполнен в симуляции на стороне плательщика. "
+                     "Источник — статус поручения плательщика. Данных о зачислении получателю нет."),
+        "declined": ("payer_document", "Платёж отклонён. Источник — статус поручения плательщика."),
+        "awaiting_confirmation": ("draft", "Карточка ожидает подтверждения. Отправки в банк ещё не было."),
+        "awaiting_code": ("draft", "Карточка ожидает ввода учебного кода. Отправки в банк ещё не было."),
+        "cancelled": ("draft", "Карточка отменена. Отправки в банк не было."),
+        "expired": ("draft", "Срок карточки истёк. Отправки в банк не было."),
+        "stale": ("draft", "Обработка остановлена. Проверьте карточку и подготовьте новую."),
+    }.get(stage, ("draft", "Подтверждение получено. Статус банка пока неизвестен. Проверьте эту же карточку."))
+    return {
+        "document_id": draft["document_id"], "stage": stage, "bank_status": draft["bank_status"],
+        "source": source, "beneficiary_credit": "unknown", "message": message,
     }
 
 
@@ -208,17 +231,24 @@ def advance(path: Path, session, draft_id, actor, *, delay):
                 else:
                     document_id = row["document_id"]
                     audit(db, trace, "bank.call", version, operation="sign", document_id=document_id)
-                    bank.sign(
+                    signed = bank.sign(
                         db, client, document_id, sign_body(row, actor), row["sign_key"],
                         authorization_id=draft_id, expected_attributes=json.loads(row["attributes"]),
                         reserve_cents=snapshot["reserve_cents"],
                     )
+                    status = signed["status"]["id"]
+                    if status == BANK_STATUS["accepted"]:
+                        stage, execute_at, event = "accepted", time() + delay, "sign.accepted"
+                    elif status == BANK_STATUS["awaiting_second_signature"]:
+                        stage, execute_at, event = "awaiting_second_signature", None, "sign.awaiting_second_signature"
+                    else:
+                        raise bank.BankError(502, "UNKNOWN_SIGN_STATUS", "Статус подписания неизвестен.")
                     db.execute(
-                        "UPDATE payment_drafts SET stage='accepted', execute_at=?, assertion=NULL WHERE id=?",
-                        (time() + delay, draft_id),
+                        "UPDATE payment_drafts SET stage=?, execute_at=?, assertion=NULL WHERE id=?",
+                        (stage, execute_at, draft_id),
                     )
                     audit(db, trace, "bank.result", version, operation="sign", status=200, document_id=document_id)
-                    audit(db, trace, "sign.accepted", version, document_id=document_id, bank_status=17020)
+                    audit(db, trace, event, version, document_id=document_id, bank_status=status)
         except (bank.BankError, OSError, sqlite3.Error) as exc:
             with connection(path, write=True) as db:
                 row = get_draft(db, session, draft_id)
@@ -244,10 +274,19 @@ def settle_due(path: Path):
         for row in rows:
             try:
                 db.execute("SAVEPOINT settle_payment")
-                bank.settle(db, row["client_id"], row["document_id"])
-                db.execute("UPDATE payment_drafts SET stage='executed' WHERE id=?", (row["id"],))
-                audit(db, row["trace_id"], "payment.executed", row["version"],
-                      document_id=row["document_id"], bank_status=17041)
+                document = bank.document(db, row["client_id"], row["document_id"])
+                if document["status"]["id"] == BANK_STATUS["accepted"]:
+                    document = bank.settle(db, row["client_id"], row["document_id"])
+                status = document["status"]
+                if status["id"] == BANK_STATUS["executed"]:
+                    stage = "executed"
+                elif status["name"] == "Отклонен":
+                    stage = "declined"
+                else:
+                    raise bank.BankError(502, "UNKNOWN_SETTLEMENT_STATUS", "Статус исполнения неизвестен.")
+                db.execute("UPDATE payment_drafts SET stage=?, execute_at=NULL WHERE id=?", (stage, row["id"]))
+                audit(db, row["trace_id"], f"payment.{stage}", row["version"],
+                      document_id=row["document_id"], bank_status=status["id"])
             except (bank.BankError, sqlite3.Error) as exc:
                 db.execute("ROLLBACK TO settle_payment")
                 db.execute("UPDATE payment_drafts SET execute_at=? WHERE id=?", (time() + 5, row["id"]))

@@ -143,3 +143,117 @@ class ArchiveFlowTests(unittest.TestCase):
         other.post("/api/chat", json={"message": "Остаток"})
         self.assertEqual(other.get(f"/api/traces/{result['trace_id']}").status_code, 404)
         self.assertEqual(self.http.get(f"/api/traces/{result['trace_id']}").status_code, 200)
+
+    def test_chat_explains_the_failed_read_and_preserves_bank_error_code(self):
+        from unittest.mock import patch
+        from backend import bank
+
+        for operation, status, message, source in (
+            ("documents", 500, "Найди последний платёж", "история документов"),
+            ("balance", 502, "Сколько денег?", "остаток счёта"),
+            ("balance", 504, "Сколько денег?", "остаток счёта"),
+        ):
+            with self.subTest(operation=operation, status=status):
+                account = self.attrs[20095193][bank.ACCOUNT]
+                with patch.object(bank, operation, side_effect=bank.BankError(status, "DEMO_READ", "failure")):
+                    reply = self.http.post("/api/chat", json={"message": message, "account": account}).json()
+                self.assertEqual(reply["state"], "bank_error")
+                self.assertIn(source, reply["message"])
+                self.assertNotIn("draft", reply["data"])
+                why = self.http.post("/api/chat", json={"message": "Почему?"}).json()
+                self.assertEqual(why["trace_id"], reply["trace_id"])
+                self.assertIn({"event": "bank.result", "operation": operation,
+                               "http_status": status, "code": "DEMO_READ"}, why["data"]["facts"])
+
+    def test_chat_reports_payer_status_without_claiming_beneficiary_credit(self):
+        from backend import payments
+        from backend.storage import connection
+
+        message = {"message": "Деньги уже у получателя?"}
+        no_payment = self.http.post("/api/chat", json=message).json()
+        self.assertIn("карточк", no_payment["message"])
+        result = self.preview(20095193)
+        draft = result["data"]["draft"]
+        draft_path = f"/api/drafts/{draft['id']}"
+        version = {"version": draft["version"]}
+        challenge = self.http.post(f"{draft_path}/signature-challenge", json=version).json()
+        accepted = self.http.post(f"{draft_path}/confirm", json={**version, "code": challenge["code"]}).json()
+        self.http.post("/api/chat", json={"message": "Да"}).raise_for_status()
+
+        status = self.http.post("/api/chat", json=message).json()
+        self.assertEqual(status["state"], "payment_status", status)
+        self.assertEqual(status["trace_id"], result["trace_id"])
+        self.assertIn("исполнение ещё не подтверждено", status["message"])
+        summary = status["data"]["payment_status"]
+        self.assertEqual(summary["bank_status"], 17020)
+        self.assertEqual(summary["source"], "mock_sign")
+        self.assertEqual(summary["beneficiary_credit"], "unknown")
+        self.assertEqual(summary["document_id"], accepted["document_id"])
+
+        with connection(self.path, write=True) as db:
+            db.execute("UPDATE payment_drafts SET execute_at=0 WHERE id=?", (draft["id"],))
+        payments.settle_due(self.path)
+        scoped = {**message, "trace_id": result["trace_id"]}
+        status = self.http.post("/api/chat", json=scoped).json()
+        self.assertIn("на стороне плательщика", status["message"])
+        self.assertIn("зачислении получателю", status["message"])
+        summary = status["data"]["payment_status"]
+        self.assertEqual(summary["bank_status"], 17041)
+        self.assertEqual(summary["source"], "payer_document")
+        self.assertEqual(summary["beneficiary_credit"], "unknown")
+        explanation = self.http.post("/api/chat", json={"message": "Почему?"}).json()
+        self.assertEqual(explanation["data"]["payment_status"], summary)
+
+        other = self.enterContext(TestClient(self.app))
+        other.post("/api/session", json={}).raise_for_status()
+        self.assertEqual(other.post("/api/chat", json=scoped).status_code, 404)
+
+    def test_settlement_observes_bank_decline_without_reporting_execution(self):
+        from unittest.mock import patch
+        from backend import bank, payments
+        from backend.storage import connection
+
+        result = self.preview(20095193)
+        draft = result["data"]["draft"]
+        path = f"/api/drafts/{draft['id']}"
+        version = {"version": draft["version"]}
+        code = self.http.post(f"{path}/signature-challenge", json=version).json()["code"]
+        accepted = self.http.post(f"{path}/confirm", json={**version, "code": code}).json()
+        with connection(self.path, write=True) as db:
+            db.execute("UPDATE payment_drafts SET execute_at=0 WHERE id=?", (draft["id"],))
+        settle = bank.settle
+        with patch.object(bank, "settle", side_effect=lambda *args: settle(*args, declined=True)):
+            payments.settle_due(self.path)
+        status = self.http.post("/api/chat", json={"message": "Какой статус платежа?"}).json()
+        self.assertEqual(status["state"], "payment_status", status)
+        summary = status["data"]["payment_status"]
+        self.assertEqual(summary["stage"], "declined")
+        self.assertEqual(summary["source"], "payer_document")
+        self.assertIsNone(summary["bank_status"])
+        self.assertIn("отклонён", status["message"])
+        with connection(self.path) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM movements").fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM reservations").fetchone()[0], 0)
+        trace = self.http.get(f"/api/traces/{result['trace_id']}").json()
+        self.assertTrue(any(event["event"] == "payment.declined" and event["document_id"] == accepted["document_id"]
+                            for event in trace["events"]))
+
+    def test_second_signature_response_does_not_schedule_execution(self):
+        from unittest.mock import patch
+        from backend import bank
+        from backend.storage import connection
+
+        result = self.preview(20095193)
+        draft = result["data"]["draft"]
+        path = f"/api/drafts/{draft['id']}"
+        version = {"version": draft["version"]}
+        code = self.http.post(f"{path}/signature-challenge", json=version).json()["code"]
+        with patch.object(bank, "sign", return_value={"status": {"id": 17015}}):
+            accepted = self.http.post(f"{path}/confirm", json={**version, "code": code}).json()
+        self.assertEqual(accepted["stage"], "awaiting_second_signature")
+        self.assertEqual(accepted["bank_status"], 17015)
+        with connection(self.path) as db:
+            self.assertIsNone(db.execute("SELECT execute_at FROM payment_drafts WHERE id=?",
+                                         (draft["id"],)).fetchone()[0])
+        status = self.http.post("/api/chat", json={"message": "Дошёл ли платёж?"}).json()
+        self.assertIn("вторую подпись", status["message"])

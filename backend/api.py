@@ -113,7 +113,10 @@ class ConfirmInput(VersionInput):
 def trace_row(db, session, trace_id=None):
     if trace_id is None:
         row = db.execute(
-            "SELECT * FROM chat_traces WHERE session=? ORDER BY rowid DESC LIMIT 1", (session,)
+            """SELECT * FROM chat_traces AS trace WHERE session=?
+               ORDER BY COALESCE((
+                   SELECT MAX(at) FROM demo_events WHERE trace_id=trace.id AND event='chat.result'
+               ), trace.created_at) DESC, rowid DESC LIMIT 1""", (session,)
         ).fetchone()
     else:
         row = db.execute(
@@ -126,9 +129,10 @@ def trace_row(db, session, trace_id=None):
 
 def explanation(db, row):
     events = db.execute(
-        "SELECT at, event, version, result FROM demo_events WHERE trace_id=? ORDER BY id", (row["id"],)
+        "SELECT at, event, version, result FROM demo_events WHERE trace_id=? AND event<>'chat.result' ORDER BY id",
+        (row["id"],),
     )
-    return {
+    result = {
         "trace_id": row["id"],
         "facts": json.loads(row["facts"]),
         "events": [
@@ -137,6 +141,19 @@ def explanation(db, row):
             for event in events
         ],
     }
+    draft = payment_draft_for_trace(db, row["session"], row["id"])
+    if draft is not None:
+        result["payment_status"] = payments.status_summary(draft)
+    return result
+
+
+def payment_draft_for_trace(db, session, trace_id=None):
+    query = "SELECT * FROM payment_drafts WHERE session=?"
+    parameters = (session,)
+    if trace_id is not None:
+        query += " AND trace_id=?"
+        parameters += (str(trace_id),)
+    return db.execute(query + " ORDER BY rowid DESC LIMIT 1", parameters).fetchone()
 
 
 def demo_profile(profile):
@@ -337,7 +354,21 @@ def create_app(path: Path | None = None, *, settle_delay=2.0):
             db.execute("SELECT COUNT(*) FROM demo_sessions").fetchone()
         return {"status": "ok", "simulation": True}
 
-    def run_chat(db, session, client, *, message="", account=None, trace_id=None, version=None, choice=None):
+    def run_chat(db, session, client, *, message="", account=None, trace_id=None, version=None, choice=None,
+                 model_classified_balance=False):
+        if message and chat.is_payment_status_question(message):
+            if trace_id is not None:
+                trace_row(db, session, trace_id)
+            draft = payment_draft_for_trace(db, session, trace_id)
+            status = payments.status_summary(draft) if draft is not None else None
+            if draft is not None:
+                payments.audit(db, draft["trace_id"], "chat.result", draft["version"])
+            return {
+                "trace_id": draft["trace_id"] if draft is not None else None, "state": "payment_status",
+                "message": status["message"] if status else "В этой сессии нет карточки платежа для проверки статуса.",
+                "data": {"payment_status": status} if status else {},
+                "actions": [], "can_continue": False, "simulation": True,
+            }
         if message and chat.is_explanation(message):
             try:
                 previous = explanation(db, trace_row(db, session, trace_id))
@@ -346,8 +377,9 @@ def create_app(path: Path | None = None, *, settle_delay=2.0):
                     raise
                 return {"trace_id": None, "state": "no_trace", "message": "Сначала задайте вопрос",
                         "data": {}, "actions": [], "can_continue": False, "simulation": True}
+            status = previous.get("payment_status")
             return {"trace_id": previous["trace_id"], "state": "explanation",
-                    "message": "Расчёт и проверка по сохранённым данным",
+                    "message": status["message"] if status else "Расчёт и проверка по сохранённым данным",
                     "data": previous, "actions": [], "can_continue": False, "simulation": True}
         previous = trace_row(db, session, trace_id) if trace_id else None
         context = None
@@ -359,8 +391,8 @@ def create_app(path: Path | None = None, *, settle_delay=2.0):
         step = previous["version"] + 1 if previous else 1
         try:
             result = chat.handle_chat(
-                db, client, message, account=account, context=context, choice=choice, model_url=model_url,
-                model_name=model_name, model_key=model_key,
+                db, client, message, account=account, context=context, choice=choice,
+                model_classified_balance=model_classified_balance,
                 forecast_events={
                     row["account"]: json.loads(row["events"])
                     for row in db.execute("SELECT account, events FROM forecast_plans WHERE session=?", (session,))
@@ -393,6 +425,7 @@ def create_app(path: Path | None = None, *, settle_delay=2.0):
                 "UPDATE chat_traces SET version=?, facts=?, context=? WHERE id=?",
                 (step, encode(json.loads(previous["facts"]) + facts), context_json, current_id),
             )
+        payments.audit(db, current_id, "chat.result", step)
         for fact in facts:
             if fact.get("event") in {"bank.call", "bank.result", "recipient.conflict"}:
                 payments.audit(db, current_id, fact["event"], step,
@@ -416,12 +449,20 @@ def create_app(path: Path | None = None, *, settle_delay=2.0):
     def post_chat(body: ChatInput, request: Request, response: Response):
         if not body.message.strip():
             raise HTTPException(422, "Введите сообщение")
+        model_classified_balance = False
+        if model_url and body.trace_id is None and (query := chat.balance_query_for_model(body.message)):
+            if body.client_id is not None:
+                with connection(path) as db:
+                    _, client = session_for(db, request)
+                    if client != body.client_id:
+                        raise HTTPException(409, "Демо-профиль изменился. Обновите страницу")
+            model_classified_balance = chat.model_reads_balance(model_url, query, model_name=model_name, model_key=model_key)
         with connection(path, write=True) as db:
             session, client = session_for(db, request, response if body.client_id is None else None)
             if body.client_id is not None and client != body.client_id:
                 raise HTTPException(409, "Демо-профиль изменился. Обновите страницу")
             return run_chat(db, session, client, message=body.message, account=body.account,
-                            trace_id=body.trace_id, version=body.version)
+                            trace_id=body.trace_id, version=body.version, model_classified_balance=model_classified_balance)
 
     @app.post("/api/chat/choices")
     def post_choice(body: ChoiceInput, request: Request):

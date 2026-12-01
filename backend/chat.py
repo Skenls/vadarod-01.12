@@ -12,6 +12,7 @@ from zoneinfo import ZoneInfo
 from backend import bank
 
 
+CONFIRMATION_REPLIES = {"да", "нет", "подтверждаю", "отмени", "отмена"}
 MONTHS = {
     stem: number
     for number, stem in enumerate(
@@ -51,6 +52,18 @@ def _result(state, message, *, data=None, actions=None, facts=None, **extra):
 
 def is_explanation(message):
     return bool(re.match(r"\s*(?:почему\b|объясни\b|как (?:ты|это|получилось)\b)", message.casefold()))
+
+
+def is_payment_status_question(message):
+    query = message.strip().casefold()
+    return bool(re.fullmatch(
+        r"(?:(?:какой )?статус (?:моего )?(?:плат[её]жа|перевода)"
+        r"|деньги (?:уже )?у получателя"
+        r"|(?:дош[её]л|прош[её]л|исполнен|зачислен) (?:ли )?плат[её]ж"
+        r"|плат[её]ж (?:уже )?(?:дош[её]л|прош[её]л|исполнен|зачислен)"
+        r"|(?:получатель|контрагент) (?:уже )?получил (?:плат[её]ж|деньги))[?!.]*",
+        query,
+    ))
 
 
 def _mask(account):
@@ -234,9 +247,16 @@ def _intent(message):
     return None
 
 
-def _model_reads_balance(url, query, *, model_name="qwen3:4b", model_key=None):
-    if not re.fullmatch(r"[а-яё,.?! –-]{1,220}", query):
-        return False
+def balance_query_for_model(message):
+    query = message.strip().casefold()
+    if (re.fullmatch(r"[а-яё,.?! –-]{1,220}", query)
+            and query.strip(".!") not in CONFIRMATION_REPLIES
+            and not is_explanation(query) and not is_payment_status_question(query) and _intent(query) is None):
+        return query
+    return None
+
+
+def model_reads_balance(url, query, *, model_name="qwen3:4b", model_key=None):
     connection = None
     try:
         target = urlsplit(url)
@@ -246,7 +266,7 @@ def _model_reads_balance(url, query, *, model_name="qwen3:4b", model_key=None):
             or target.username is not None
         ):
             return False
-        connection = HTTPConnection(target.hostname, target.port, timeout=5)
+        connection = HTTPConnection(target.hostname, target.port, timeout=15)
         schema = {
             "type": "object",
             "properties": {"intent": {"type": "string", "enum": ["balance", "unknown"]}},
@@ -258,7 +278,7 @@ def _model_reads_balance(url, query, *, model_name="qwen3:4b", model_key=None):
                 {"role": "system", "content": 'Определи, спрашивает ли пользователь только текущий доступный остаток. Ответь только JSON-объектом {"intent":"balance"} или {"intent":"unknown"}.'},
                 {"role": "user", "content": query},
             ],
-            "stream": False, "temperature": 0,
+            "stream": False, "temperature": 0, "max_tokens": 32,
             "response_format": {"type": "json_schema", "json_schema": {"name": "read_intent", "schema": schema}},
         }
         headers = {"Content-Type": "application/json"}
@@ -287,8 +307,7 @@ def _choice_result(kind, options, context, prompt, facts):
 
 
 def handle_chat(conn, client_id, message, *, account=None, context=None, choice=None,
-                today=None, page_size=20, forecast_events=None, model_url=None,
-                model_name="qwen3:4b", model_key=None):
+                today=None, page_size=20, forecast_events=None, model_classified_balance=False):
     """Recognize a chat request and return presentation data and optional local draft."""
     today = today or datetime.now(MINSK_ZONE).date()
     raw = message.strip()
@@ -296,7 +315,7 @@ def handle_chat(conn, client_id, message, *, account=None, context=None, choice=
     facts = []
     step = "profile"
 
-    if query.strip(".!") in {"да", "нет", "подтверждаю", "отмени", "отмена"}:
+    if query.strip(".!") in CONFIRMATION_REPLIES:
         return _result(
             "confirmation_required",
             "Для подписи или отмены воспользуйтесь действиями на карточке платежа.",
@@ -326,9 +345,7 @@ def handle_chat(conn, client_id, message, *, account=None, context=None, choice=
         else:
             context = {}
 
-    if intent is None and model_url and _model_reads_balance(
-        model_url, query, model_name=model_name, model_key=model_key,
-    ):
+    if intent is None and model_classified_balance:
         intent = "balance"
         facts.append({"event": "intent.local_model", "intent": "balance"})
     if intent is None:

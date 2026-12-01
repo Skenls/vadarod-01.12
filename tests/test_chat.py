@@ -154,12 +154,14 @@ class ChatTests(TestCase):
             worker.start()
             try:
                 url = f"http://127.0.0.1:{server.server_port}/v1/chat/completions"
-                read = self.message(
-                    "Каков объём средств в моём распоряжении", account=ACCOUNT, model_url=url,
-                    model_name="local-test-model", model_key="local-test-token",
-                )
-                refused = self.message("Сделай всё как в прошлый раз", account=ACCOUNT, model_url=url)
-                self.message("Код 1234", account=ACCOUNT, model_url=url)
+                query = chat.balance_query_for_model("Каков объём средств в моём распоряжении")
+                accepted = chat.model_reads_balance(url, query, model_name="local-test-model", model_key="local-test-token")
+                read = self.message(query, account=ACCOUNT, model_classified_balance=accepted)
+                query = chat.balance_query_for_model("Сделай всё как в прошлый раз")
+                accepted = chat.model_reads_balance(url, query)
+                refused = self.message(query, account=ACCOUNT, model_classified_balance=accepted)
+                for phrase in ("Код 1234", "Деньги уже у получателя?", "Почему?", "Да", "Сколько денег?"):
+                    self.assertIsNone(chat.balance_query_for_model(phrase))
             finally:
                 server.shutdown()
                 worker.join()
