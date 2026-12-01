@@ -1,6 +1,6 @@
 import asyncio
 from contextlib import asynccontextmanager, suppress
-from datetime import date, datetime
+from datetime import date as Date, datetime
 from decimal import Decimal
 import hashlib
 import ipaddress
@@ -99,6 +99,17 @@ class ChoiceInput(Input):
     choice: Annotated[str, Field(min_length=1, max_length=80)]
 
 
+class ForecastActionInput(Input):
+    trace_id: UUID
+    version: Annotated[int, Field(ge=1)]
+    operation: Literal["compare", "prepare", "update", "remove"]
+    date: Date | None = None
+    event_id: Annotated[str, Field(min_length=1, max_length=80)] | None = None
+    amount_cents: Annotated[int, Field(strict=True, gt=0, le=chat.MAX_MONEY_CENTS)] | None = None
+    recipient_id: Annotated[str, Field(min_length=1, max_length=80)] | None = None
+    purpose: Annotated[str, Field(min_length=1, max_length=bank.MAX_PURPOSE_LENGTH)] | None = None
+
+
 class BankPatch(Input):
     attributes: list[dict[str, str | None]]
     isFavorite: bool | None = None
@@ -106,6 +117,10 @@ class BankPatch(Input):
 
 class VersionInput(Input):
     version: Annotated[int, Field(ge=1)]
+
+
+class ChallengeInput(VersionInput):
+    acknowledged_document_id: Annotated[int, Field(strict=True, gt=0, le=2**53 - 1)] | None = None
 
 
 class ConfirmInput(VersionInput):
@@ -171,7 +186,7 @@ def document_day(value):
     if not value:
         return None
     try:
-        return date.fromisoformat(value[:10]).isoformat()
+        return Date.fromisoformat(value[:10]).isoformat()
     except ValueError:
         return datetime.strptime(value[:10], "%d.%m.%Y").date().isoformat()
 
@@ -363,7 +378,7 @@ def create_app(path: Path | None = None, *, settle_delay=2.0):
         return {"status": "ok", "simulation": True}
 
     def run_chat(db, session, client, *, message="", account=None, trace_id=None, version=None, choice=None,
-                 intent=None):
+                 intent=None, forecast_action=None):
         if intent == "payment_status":
             if trace_id is not None:
                 trace_row(db, session, trace_id)
@@ -395,12 +410,14 @@ def create_app(path: Path | None = None, *, settle_delay=2.0):
             if previous["version"] != version or previous["expires_at"] <= time() or not previous["context"]:
                 raise HTTPException(409, "Уточнение больше не действует. Начните новый запрос")
             context = json.loads(previous["context"])
+        if forecast_action is not None and not (context and "forecast_snapshot" in context):
+            raise HTTPException(409, "Сначала рассчитайте прогноз")
         current_id = previous["id"] if previous else str(uuid4())
         step = previous["version"] + 1 if previous else 1
         try:
             result = chat.handle_chat(
                 db, client, message, account=account, context=context, choice=choice,
-                intent=intent,
+                intent=intent, forecast_action=forecast_action,
                 forecast_events={
                     row["account"]: json.loads(row["events"])
                     for row in db.execute("SELECT account, events FROM forecast_plans WHERE session=?", (session,))
@@ -450,7 +467,10 @@ def create_app(path: Path | None = None, *, settle_delay=2.0):
             result.setdefault("data", {})["draft"] = draft
         return {
             **result, "trace_id": current_id, "version": step,
-            "can_continue": context_value is not None, "simulation": True,
+            "can_continue": context_value is not None and (
+                "forecast_snapshot" not in context_value or bool(context_value.get("allowed"))
+            ),
+            "simulation": True,
         }
 
     @app.post("/api/chat")
@@ -496,6 +516,15 @@ def create_app(path: Path | None = None, *, settle_delay=2.0):
             return run_chat(db, session, client, trace_id=body.trace_id,
                             version=body.version, choice=body.choice)
 
+    @app.post("/api/chat/forecast-action")
+    def post_forecast_action(body: ForecastActionInput, request: Request):
+        with connection(path, write=True) as db:
+            session, client = session_for(db, request)
+            return run_chat(
+                db, session, client, trace_id=body.trace_id, version=body.version,
+                forecast_action=body.model_dump(mode="json", exclude={"trace_id", "version"}, exclude_none=True),
+            )
+
     @app.get("/api/traces/{trace_id}")
     def get_trace(trace_id: UUID, request: Request):
         with connection(path) as db:
@@ -518,12 +547,12 @@ def create_app(path: Path | None = None, *, settle_delay=2.0):
             return payments.public_draft(db, payments.get_draft(db, session, str(draft_id)))
 
     @app.post("/api/drafts/{draft_id}/signature-challenge")
-    def challenge(draft_id: UUID, body: VersionInput, request: Request):
+    def challenge(draft_id: UUID, body: ChallengeInput, request: Request):
         with connection(path, write=True) as db:
             session, _ = session_for(db, request)
             row = payments.get_draft(db, session, str(draft_id))
             payments.check_version(row, body.version)
-            return payments.issue_challenge(db, row, otp_secret)
+            return payments.issue_challenge(db, row, otp_secret, acknowledged_document_id=body.acknowledged_document_id)
 
     @app.post("/api/drafts/{draft_id}/confirm")
     def confirm(draft_id: UUID, body: ConfirmInput, request: Request):
@@ -573,8 +602,8 @@ def create_app(path: Path | None = None, *, settle_delay=2.0):
         id: int, request: Request, x_request_id: Annotated[UUID, Header()],
         doc_type: Annotated[str | None, Query(alias="docType")] = None,
         status_id: Annotated[int | None, Query(alias="statusId")] = None,
-        date_from: Annotated[date | None, Query(alias="dateFrom")] = None,
-        date_to: Annotated[date | None, Query(alias="dateTo")] = None,
+        date_from: Annotated[Date | None, Query(alias="dateFrom")] = None,
+        date_to: Annotated[Date | None, Query(alias="dateTo")] = None,
         is_favorite: Annotated[bool | None, Query(alias="isFavorite")] = None,
         limit: Annotated[int, Query(ge=1, le=100)] = 20,
         offset: Annotated[int, Query(ge=0, le=2**31 - 1)] = 0,

@@ -162,6 +162,30 @@ class LiveChatTests(unittest.TestCase):
         self.assertEqual(data["conditional"]["horizon_balance_cents"], 78_000)
         self.assertNotIn("draft", data)
 
+        def action(current, operation, **fields):
+            return self.request("/api/chat/forecast-action", {
+                "trace_id": current["trace_id"], "version": current["version"],
+                "operation": operation, **fields,
+            })
+
+        compared = action(reply, "compare", date=receipt, amount_cents=85_000)
+        self.assertIn("comparison", compared["data"])
+        expense_entry = next(item for item in compared["data"]["plan_events"] if item["date"] == expense)
+        updated = action(compared, "update", event_id=expense_entry["id"], date=expense, amount_cents=1_780_000)
+        self.assertEqual(updated["data"]["max_payment_cents"], 23_000)
+        last_entry = next(item for item in updated["data"]["plan_events"] if item["date"] == end)
+        removed = action(updated, "remove", event_id=last_entry["id"])
+        self.assertEqual(removed["data"]["max_payment_cents"], 153_000)
+        recipient = removed["data"]["forecast_recipients"][0]
+        prepared = action(removed, "prepare", amount_cents=13_000, recipient_id=recipient["id"],
+                          purpose="Оплата поставки")
+        self.assertEqual(prepared["state"], "preview", prepared["message"])
+        self.assertEqual(prepared["trace_id"], reply["trace_id"])
+        draft = prepared["data"]["draft"]
+        self.assertEqual(draft["payment"]["amount_cents"], 13_000)
+        self.request(f"/api/drafts/{draft['id']}/cancel", {"version": draft["version"]})
+        self.assertEqual(len(self.documents()), 6)
+
     def test_payment_confirmation_and_status_t3_t7_t9_t14_t16(self):
         reply = self.chat(f"Повтори последний платёж {self.p1['recipient_unp']}, но на 850 BYN. Оставь 500")
         self.assertEqual(reply["state"], "preview", reply["message"])
@@ -205,6 +229,17 @@ class LiveChatTests(unittest.TestCase):
         self.assertEqual(writes, [(name, document_id) for name in ("create", "patch", "sign")])
         self.assertEqual(sum(event["event"] == "payment.executed" for event in events), 1)
         self.assertFalse(draft["payment"]["recipient_account"] in json.dumps(why["data"]))
+
+        repeated = self.chat(f"Повтори последний платёж {self.p1['recipient_unp']}, но на 850 BYN. Оставь 500")
+        second_draft = repeated["data"]["draft"]
+        self.assertEqual(second_draft["payment"]["source_document_id"], document_id)
+        second_path = f"/api/drafts/{second_draft['id']}"
+        second_version = {"version": second_draft["version"]}
+        warning = self.request(f"{second_path}/signature-challenge", second_version)
+        self.assertEqual(warning["duplicate"]["document_id"], document_id)
+        self.assertNotIn("code", warning)
+        self.request(f"{second_path}/cancel", second_version)
+        self.assertEqual(len(self.documents()), 7)
 
     def check_payment_question(self, original, document_id, status, source):
         reply = self.chat("Деньги уже у получателя?")

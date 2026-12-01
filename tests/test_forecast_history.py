@@ -69,12 +69,13 @@ class ForecastHistoryTests(unittest.TestCase):
         self.assertEqual(confirmed["data"]["conditional"]["horizon_balance_cents"], 1_866_425)
         self.assertEqual(confirmed["data"]["base_horizon_balance_cents"], 1_898_000)
         self.assertIsNone(confirmed["forecast_events"])
-        self.assertEqual(confirmed["facts"][-1]["recurring_estimates"], [estimate])
-        self.assertNotIn("context", confirmed)
+        calculation = next(fact for fact in confirmed["facts"] if fact["event"] == "forecast.calculated")
+        self.assertEqual(calculation["recurring_estimates"], [estimate])
+        self.assertNotIn("pending", confirmed["context"])
 
         skipped = self.send("", context=preview["context"], choice="skip_recurring")
         self.assertIsNone(skipped["data"]["conditional"])
-        self.assertNotIn("context", skipped)
+        self.assertNotIn("pending", skipped["context"])
 
     def test_skip_recurrence_already_covered_by_calendar_or_explicit_repeat(self):
         planned = self.send(PROMPT + " 5 декабря расход 315,75.")

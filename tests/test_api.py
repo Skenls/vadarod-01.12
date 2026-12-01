@@ -38,6 +38,17 @@ class APIBoundaryTests(unittest.TestCase):
         self.assertEqual(response.status_code, 422)
         self.assertNotIn("secret", response.text)
 
+    def test_existing_database_gains_duplicate_acknowledgment_column(self):
+        from backend.storage import connection, initialize
+
+        with connection(self.path, write=True) as db:
+            db.execute("ALTER TABLE payment_drafts DROP COLUMN otp_duplicate_document_id")
+        initialize(self.path)
+        initialize(self.path)
+        with connection(self.path) as db:
+            columns = {row[1] for row in db.execute("PRAGMA table_info(payment_drafts)")}
+        self.assertIn("otp_duplicate_document_id", columns)
+
     def test_allowed_ip_restricts_and_allows_web_and_api(self):
         import os
         from unittest.mock import patch
@@ -108,6 +119,19 @@ class ArchiveFlowTests(unittest.TestCase):
         response = self.http.post("/api/chat", json={"message": f"Повтори последний платёж {unp}, но на 850 BYN. Оставь 500"})
         self.assertEqual(response.status_code, 200)
         return response.json()
+
+    def test_forecast_action_requires_its_session_trace_and_version(self):
+        prompt = "Хватит ли денег, если сегодня заплачу 850? Оставь 500."
+        number = self.attrs[20095193]["COMMON_COLUMNS_CUSTOMER_ACCOUNT"]
+        forecast = self.http.post("/api/chat", json={"message": prompt, "account": number}).json()
+        self.assertEqual(forecast["state"], "forecast")
+        action = {"trace_id": forecast["trace_id"], "version": forecast["version"], "operation": "compare"}
+        path = "/api/chat/forecast-action"
+        self.assertEqual(self.http.post(path, json={**action, "version": action["version"] + 1}).status_code, 409)
+        self.assertEqual(self.http.post(path, json={**action, "amount_cents": True}).status_code, 422)
+        with TestClient(self.app) as other:
+            self.assertEqual(other.post("/api/session", json={}).status_code, 200)
+            self.assertEqual(other.post(path, json=action).status_code, 404)
 
     def test_chat_model_controls_even_familiar_requests(self):
         with patch("backend.chat.classify_message", return_value="unknown"):

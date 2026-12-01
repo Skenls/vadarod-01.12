@@ -31,6 +31,7 @@ CREATE TABLE IF NOT EXISTS payment_drafts (
     otp_digest TEXT,
     otp_expires_at REAL,
     otp_attempts INTEGER NOT NULL DEFAULT 0,
+    otp_duplicate_document_id INTEGER,
     create_key TEXT,
     sign_key TEXT,
     assertion TEXT,
@@ -88,5 +89,9 @@ def initialize(path: Path):
         db.execute("PRAGMA journal_mode = WAL")
         bank.init(db)
         db.executescript(SCHEMA)
+        db.execute("BEGIN IMMEDIATE")
+        if not any(row[1] == "otp_duplicate_document_id" for row in db.execute("PRAGMA table_info(payment_drafts)")):
+            db.execute("ALTER TABLE payment_drafts ADD COLUMN otp_duplicate_document_id INTEGER")
+        db.commit()
     finally:
         db.close()

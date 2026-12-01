@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ComponentRef, type ReactNode } from 'react';
+import { useEffect, useId, useRef, useState, type ComponentRef, type ReactNode } from 'react';
 import {
   ActivityIndicator,
   KeyboardAvoidingView,
@@ -42,6 +42,13 @@ type PaymentStatus = {
   message: string;
   next_step?: string | null;
 };
+type Duplicate = {
+  document_id: number;
+  document_date: string | null;
+  status_date?: string | null;
+  status_id: number;
+  status_name: string;
+};
 type Draft = {
   id: string;
   trace_id: string;
@@ -52,6 +59,7 @@ type Draft = {
   business_description: string | null;
   document_id: number | null;
   payment_status?: PaymentStatus | null;
+  duplicate?: Duplicate;
   actions: string[];
   payment: {
     account: string;
@@ -83,6 +91,19 @@ type ProjectionRow = {
   balance_cents: number;
   source: string;
 };
+type Projection = {
+  trajectory: ProjectionRow[];
+  minimum_balance_cents: number;
+  horizon_balance_cents: number;
+  first_zero_shortfall_date: string | null;
+  first_reserve_shortfall_date: string | null;
+};
+type PlanEvent = { id: string; date: string; amount_cents: number; kind: 'expense' | 'receipt' };
+type ForecastAction =
+  | { operation: 'compare'; date: string; amount_cents: number }
+  | { operation: 'prepare'; recipient_id: string; purpose: string; amount_cents: number }
+  | { operation: 'update'; event_id: string; date: string; amount_cents: number }
+  | { operation: 'remove'; event_id: string };
 type Forecast = {
   today?: string;
   horizon?: string | null;
@@ -107,13 +128,18 @@ type Forecast = {
   }[];
   recurring_status?: 'proposed' | 'included';
   trajectory?: ProjectionRow[];
-  conditional?: {
-    trajectory: ProjectionRow[];
-    minimum_balance_cents: number;
-    horizon_balance_cents: number;
-    first_zero_shortfall_date: string | null;
-    first_reserve_shortfall_date: string | null;
-  } | null;
+  conditional?: Projection | null;
+  plan_events?: PlanEvent[];
+  forecast_account?: string;
+  forecast_recipients?: Choice[];
+  comparison?: {
+    date: string;
+    amount_cents: number;
+    today: Projection;
+    later: Projection;
+    conditional_today?: Projection | null;
+    conditional_later?: Projection | null;
+  };
 };
 type AuditEntry = Calculation & {
   event?: string;
@@ -160,6 +186,7 @@ type Turn = { label: string; reply: Response };
 type ChatCommand =
   | { message: string; trace?: Trace; draft?: Pick<Draft, 'id' | 'version'>; label?: string }
   | { choice: Choice; trace: Trace }
+  | { forecast: ForecastAction; trace: Trace; label: string }
   | { sample: number; label: string; intent: 'repeat' | 'find' | 'conflict' };
 
 const primaryProfile = 2000000020;
@@ -176,7 +203,7 @@ const draftPath = (draft: Draft) => `/api/drafts/${draft.id}`;
 const isOpenDraft = (draft: Draft) => ['awaiting_confirmation', 'awaiting_code'].includes(draft.stage);
 
 function Action({
-  label, onPress, icon, variant = 'subtle', disabled = false, expanded,
+  label, onPress, icon, variant = 'subtle', disabled = false, expanded, selected, accessibilityLabel,
 }: {
   label: string;
   onPress: () => void;
@@ -184,13 +211,15 @@ function Action({
   variant?: 'subtle' | 'primary' | 'outline';
   disabled?: boolean;
   expanded?: boolean;
+  selected?: boolean;
+  accessibilityLabel?: string;
 }) {
   const color = variant === 'primary' ? C.white : colors.teal;
   return (
     <Pressable
       accessibilityRole="button"
-      accessibilityLabel={label}
-      accessibilityState={{ disabled, expanded }}
+      accessibilityLabel={accessibilityLabel ?? label}
+      accessibilityState={{ disabled, expanded, selected }}
       onPress={onPress}
       disabled={disabled}
       style={({ pressed }) => [s.action, s[variant], pressed && s.pressed, disabled && s.disabled]}
@@ -274,11 +303,204 @@ function Trajectory({ rows }: { rows: ProjectionRow[] }) {
   );
 }
 
+function positiveCents(text: string) {
+  const amount = text.trim().replace(/\s/g, '').replace(',', '.');
+  if (!/^\d+(?:\.\d{1,2})?$/.test(amount)) return undefined;
+  const [whole, fraction = ''] = amount.split('.');
+  const cents = Number(whole) * 100 + Number(fraction.padEnd(2, '0'));
+  return cents > 0 && cents <= 10 ** 14 ? cents : undefined;
+}
+
+function isCalendarDate(value: string) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const parsed = new Date(value);
+  return !Number.isNaN(parsed.getTime()) && parsed.toISOString().slice(0, 10) === value;
+}
+
+function ForecastInput({ label, value, onChange, busy, error, decimal, placeholder }: {
+  label: string;
+  value: string;
+  onChange: (value: string) => void;
+  busy: boolean;
+  error?: string;
+  decimal?: boolean;
+  placeholder?: string;
+}) {
+  const errorId = useId();
+  return (
+    <View style={s.field}>
+      <Text style={s.small}>{label}</Text>
+      <TextInput
+        accessibilityLabel={label}
+        accessibilityHint={Platform.OS === 'web' ? undefined : error}
+        {...(Platform.OS === 'web' ? { 'aria-invalid': Boolean(error), 'aria-describedby': error ? errorId : undefined } : {})}
+        value={value}
+        onChangeText={onChange}
+        editable={!busy}
+        inputMode={decimal ? 'decimal' : 'text'}
+        placeholder={placeholder}
+        placeholderTextColor={colors.muted}
+        style={[s.codeInput, error && s.invalidInput]}
+      />
+      {error && <Text nativeID={errorId} accessibilityRole="alert" style={s.errorText}>{error}</Text>}
+    </View>
+  );
+}
+
+function ForecastControls({ data, busy, onAction }: {
+  data: ChatData;
+  busy: boolean;
+  onAction: (operation: ForecastAction, label: string) => void;
+}) {
+  const [mode, setMode] = useState<'prepare' | 'compare' | 'edit'>();
+  const [editing, setEditing] = useState<PlanEvent>();
+  const [amount, setAmount] = useState('');
+  const [date, setDate] = useState('');
+  const [recipient, setRecipient] = useState<Choice>();
+  const [purpose, setPurpose] = useState('');
+  const [checked, setChecked] = useState(false);
+  const amountCents = positiveCents(amount);
+  const canCompare = data.today && data.horizon && data.horizon > data.today;
+  const canPrepare = data.max_payment_cents != null && data.max_payment_cents > 0;
+  const purposeText = purpose.trim();
+  const purposeError = !purposeText
+    ? 'Укажите назначение платежа.'
+    : [...purposeText].length > 210 ? 'Сократите назначение платежа до 210 символов.' : undefined;
+  const dateError = !isCalendarDate(date)
+    ? 'Укажите дату в формате ГГГГ-ММ-ДД.'
+    : mode === 'compare' && data.today && data.horizon && (date <= data.today || date > data.horizon)
+      ? 'Выберите дату после сегодняшней и в пределах горизонта.'
+      : mode === 'edit' && data.today && date < data.today ? 'Укажите сегодняшнюю или более позднюю дату.' : undefined;
+
+  function openForm(next: 'prepare' | 'compare' | 'edit', event?: PlanEvent) {
+    setMode(next);
+    setEditing(event);
+    setChecked(false);
+    setRecipient(undefined);
+    setPurpose('');
+    const initialAmount = event?.amount_cents ?? (next === 'compare' ? data.amount_cents : undefined);
+    setAmount(initialAmount ? (initialAmount / 100).toFixed(2).replace('.', ',') : '');
+    setDate(event?.date ?? (next === 'compare' ? data.horizon ?? '' : ''));
+  }
+
+  function submit() {
+    setChecked(true);
+    if (!amountCents) return;
+    if (mode === 'prepare' && recipient && !purposeError) {
+      onAction({ operation: 'prepare', recipient_id: recipient.id, amount_cents: amountCents, purpose: purposeText },
+        `Подготовить ${money(amountCents)} · ${recipient.label}`);
+    }
+    if (mode === 'compare' && !dateError) {
+      onAction({ operation: 'compare', date, amount_cents: amountCents }, `Сравнить оплату сегодня и ${day(date)}`);
+    }
+    if (mode === 'edit' && editing && !dateError) {
+      onAction({ operation: 'update', event_id: editing.id, date, amount_cents: amountCents }, 'Сохранить событие плана');
+    }
+  }
+
+  const form = mode && (
+    <View style={s.conditional}>
+      <Text style={s.cardTitle}>
+        {mode === 'prepare' ? 'Параметры нового платежа' : mode === 'compare' ? 'Дата для сравнения' : 'Изменить событие плана'}
+      </Text>
+      {mode === 'prepare' && (
+        <View style={s.field}>
+          <Text style={s.small}>Получатель из справочника</Text>
+          {data.forecast_recipients?.map((record) => (
+            <Action key={record.id} label={record.label} selected={record.id === recipient?.id}
+              variant={record.id === recipient?.id ? 'primary' : 'outline'} icon={record.id === recipient?.id ? 'checkmark' : undefined}
+              onPress={() => setRecipient(record)} disabled={busy} />
+          ))}
+          {checked && !recipient && <Text accessibilityRole="alert" style={s.errorText}>Выберите получателя.</Text>}
+        </View>
+      )}
+      {mode !== 'prepare' && (
+        <ForecastInput label={mode === 'compare' ? 'Дата поздней оплаты' : 'Дата события'} value={date}
+          onChange={setDate} placeholder="ГГГГ-ММ-ДД" busy={busy} error={checked ? dateError : undefined} />
+      )}
+      <ForecastInput label="Сумма, BYN" value={amount} onChange={setAmount} busy={busy} decimal
+        error={checked && !amountCents ? 'Введите положительную сумму до 1 000 000 000 000 BYN с точностью до копеек.' : undefined} />
+      {mode === 'prepare' && (
+        <>
+          <ForecastInput label="Назначение платежа" value={purpose} onChange={setPurpose} busy={busy}
+            error={checked ? purposeError : undefined} />
+          <Text style={s.small}>Проверим баланс, план и реквизиты. Для отправки понадобится подпись в новой карточке.</Text>
+        </>
+      )}
+      {mode === 'compare' && <Text style={s.small}>Отложенная дата используется только в расчёте.</Text>}
+      <View style={s.composerTools}>
+        <Action label={mode === 'prepare' ? 'Проверить и подготовить' : mode === 'compare' ? 'Рассчитать обе даты' : 'Сохранить'}
+          onPress={submit} disabled={busy} variant="primary" icon="checkmark" />
+        <Action label="Закрыть форму" onPress={() => { setMode(undefined); setEditing(undefined); }} disabled={busy} />
+      </View>
+    </View>
+  );
+
+  return (
+    <>
+      <View style={s.composerTools}>
+        {canPrepare && !!data.forecast_recipients?.length && (
+          <Action label="Подготовить платёж по прогнозу" onPress={() => openForm('prepare')} disabled={busy}
+            icon="receipt-outline" variant="outline" expanded={mode === 'prepare'} />
+        )}
+        {canCompare && (
+          <Action label="Сравнить сегодня и позже" onPress={() => openForm('compare')} disabled={busy}
+            icon="calendar-outline" variant="outline" expanded={mode === 'compare'} />
+        )}
+      </View>
+      {!!data.forecast_recipients?.length && !canPrepare && (
+        <Text style={s.small}>
+          {data.max_payment_cents === 0
+            ? 'По учтённым списаниям сейчас нет суммы для нового платежа с этим резервом.'
+            : 'Чтобы подготовить платёж из прогноза, уточните плановые расходы и предел платежа.'}
+        </Text>
+      )}
+      {mode !== 'edit' && form}
+      {!!data.plan_events?.length && (
+        <View style={s.conditional}>
+          <Text style={s.cardTitle}>События плана по этому счёту</Text>
+          {data.plan_events.map((event) => {
+            const label = event.kind === 'receipt' ? 'Поступление · допущение' : 'Списание';
+            const details = `${day(event.date)} · ${money(event.amount_cents)}`;
+            return (
+              <View key={event.id} style={s.event}>
+                <Field label={label} value={details} />
+                <View style={s.composerTools}>
+                  <Action label="Изменить" accessibilityLabel={`Изменить · ${details}`} onPress={() => openForm('edit', event)} disabled={busy}
+                    icon="create-outline" expanded={editing?.id === event.id} />
+                  <Action label="Удалить" accessibilityLabel={`Удалить · ${details}`}
+                    onPress={() => onAction({ operation: 'remove', event_id: event.id }, `Удалить из плана · ${details}`)}
+                    disabled={busy} icon="trash-outline" variant="outline" />
+                </View>
+                {mode === 'edit' && editing?.id === event.id && form}
+              </View>
+            );
+          })}
+        </View>
+      )}
+
+    </>
+  );
+}
+
+function ComparisonProjection({ label, data }: { label: string; data: Projection }) {
+  return (
+    <View style={s.conditional}>
+      <Text style={s.fieldValue}>{label}</Text>
+      <Amount label="Минимальный остаток" cents={data.minimum_balance_cents} />
+      <Amount label="Остаток к концу периода" cents={data.horizon_balance_cents} />
+      <Field label="Первая нехватка средств" value={data.first_zero_shortfall_date ? day(data.first_zero_shortfall_date) : 'По учтённым событиям не выявлена'} />
+      <Field label="Первое нарушение резерва" value={data.first_reserve_shortfall_date ? day(data.first_reserve_shortfall_date) : 'По учтённым событиям не выявлено'} />
+    </View>
+  );
+}
+
 function ForecastCard({ data, onOpen }: { data: ChatData; onOpen: OpenDocument }) {
   const calendarKnown = data.calendar_status ? data.calendar_status !== 'unavailable' : Boolean(data.events?.length);
   return (
     <Card tone="accent">
       <Text style={s.cardTitle}>{data.horizon ? `Прогноз до ${day(data.horizon)}` : 'Прогноз остатка'}</Text>
+      <Field label="Счёт прогноза" value={data.forecast_account} />
       {data.after_cents !== undefined && <Text style={s.bigAmount}>{money(data.after_cents)}</Text>}
       <Text style={s.small}>Сразу после предполагаемого расхода</Text>
       <Amount label="Доступно сейчас" cents={data.balance_cents} />
@@ -288,7 +510,7 @@ function ForecastCard({ data, onOpen }: { data: ChatData; onOpen: OpenDocument }
         <>
           <Amount label="Остаток к концу периода" cents={data.base_horizon_balance_cents ?? data.horizon_balance_cents} />
           <Amount label="Минимальный остаток" cents={data.minimum_balance_cents} />
-          <Amount label="Максимальный платёж при заданном резерве" cents={data.max_payment_cents ?? undefined} />
+          <Amount label="Предел платежа сегодня по известным списаниям" cents={data.max_payment_cents ?? undefined} />
           <Field label="Первая нехватка средств" value={data.first_zero_shortfall_date ? day(data.first_zero_shortfall_date) : undefined} />
           <Field label="Первое нарушение резерва" value={data.first_reserve_shortfall_date ? day(data.first_reserve_shortfall_date) : undefined} />
           <Amount label="Нехватка до нуля" cents={data.zero_shortfall_cents || undefined} />
@@ -342,6 +564,20 @@ function ForecastCard({ data, onOpen }: { data: ChatData; onOpen: OpenDocument }
           ))}
         </View>
       )}
+      {data.comparison && (
+        <>
+          <Text style={s.cardTitle}>Сравнение дат оплаты · {money(data.comparison.amount_cents)}</Text>
+          <ComparisonProjection label="Сегодня" data={data.comparison.today} />
+          <ComparisonProjection label={`Позже · ${day(data.comparison.date)}`} data={data.comparison.later} />
+          {data.comparison.conditional_today && data.comparison.conditional_later && (
+            <>
+              <Text style={s.cardTitle}>С учётом допущений</Text>
+              <ComparisonProjection label="Сегодня" data={data.comparison.conditional_today} />
+              <ComparisonProjection label={`Позже · ${day(data.comparison.date)}`} data={data.comparison.conditional_later} />
+            </>
+          )}
+        </>
+      )}
     </Card>
   );
 }
@@ -384,6 +620,11 @@ const eventNames: Record<string, string> = {
   'intent.local_model': 'Намерение распознано локальной моделью', 'clarification.invalid_choice': 'Вариант недоступен',
   'payment.missing_fields': 'Не заполнены обязательные поля', 'account.unavailable': 'Счёт недоступен',
   'payment.structure_invalid': 'Поручение не прошло проверку структуры',
+  'payment.duplicate_warning': 'Показано предупреждение о возможном дубле',
+  'payment.duplicate_acknowledged': 'Пользователь решил продолжить после предупреждения',
+  'forecast.plan_updated': 'Событие плана изменено',
+  'forecast.plan_removed': 'Событие плана удалено',
+  'forecast.prepare': 'Данные прогноза перепроверены для черновика',
   'payment.ineligible_request': 'Команда требует уточнения', 'payment.unsupported_parameters': 'Неподдерживаемые параметры платежа',
 };
 
@@ -582,7 +823,7 @@ function DraftCard({
     return () => { current = false; clearInterval(id); };
   }, [visible, draft]);
 
-  async function act(action: 'signature-challenge' | 'confirm' | 'cancel' | 'refresh') {
+  async function act(action: 'signature-challenge' | 'confirm' | 'cancel' | 'refresh', acknowledgedDocumentId?: number) {
     if (busy.current || sending) return;
     busy.current = true;
     revision.current += 1;
@@ -592,9 +833,15 @@ function DraftCard({
     const version = { version: draft.version };
     try {
       if (action === 'signature-challenge') {
-        const result = await demoRequest<Challenge>(`${path}/${action}`, version);
-        setChallenge(result);
-        stageCallback.current({ ...draft, stage: 'awaiting_code', actions: ['confirm', 'cancel'] });
+        const result = await demoRequest<Challenge | { duplicate: Duplicate }>(`${path}/${action}`, {
+          ...version, acknowledged_document_id: acknowledgedDocumentId,
+        });
+        if ('duplicate' in result) {
+          stageCallback.current({ ...draft, duplicate: result.duplicate });
+        } else {
+          setChallenge(result);
+          stageCallback.current({ ...draft, duplicate: undefined, stage: 'awaiting_code', actions: ['confirm', 'cancel'] });
+        }
       } else {
         const body = action === 'confirm' && draft.actions.includes('confirm') ? { ...version, code } : version;
         const next = await demoRequest<Draft>(action === 'refresh' ? path : `${path}/${action}`, action === 'refresh' ? undefined : body);
@@ -622,6 +869,8 @@ function DraftCard({
   const status = stages[draft.stage] ?? { heading: draft.stage, detail: '' };
   const draftOpen = isOpenDraft(draft);
   const declined = draft.stage === 'declined';
+  const duplicate = draft.duplicate;
+  const duplicateDate = duplicate?.status_date ?? duplicate?.document_date;
   return (
     <>
       <Card>
@@ -680,9 +929,20 @@ function DraftCard({
           <Action label="Проверить состояние" onPress={() => void act('refresh')} disabled={pending || sending} icon="refresh-outline" />
         )}
         {draft.actions.includes('request_signature') && !uncertain && (
-          <Action label="Запросить учебный SMS-код" icon="shield-checkmark-outline" variant="primary"
-            onPress={() => void act('signature-challenge')} disabled={pending || sending}
-          />
+          duplicate ? (
+            <Card tone="warning">
+              <Text style={s.cardTitle} accessibilityRole="alert">Возможный дубль платежа</Text>
+              <Text style={s.body}>Сверьте существующее поручение перед повторной оплатой.</Text>
+              <Field label={`Поручение № ${duplicate.document_id}`} value={duplicate.status_name} />
+              <Field label={duplicate.status_date ? 'Дата статуса' : 'Дата документа'} value={duplicateDate ? day(duplicateDate) : undefined} />
+              <Source id={duplicate.document_id} onOpen={onOpen} label="Открыть возможный дубль в документах" />
+              <Action label="Всё равно запросить учебный код" icon="shield-checkmark-outline" variant="outline"
+                onPress={() => void act('signature-challenge', duplicate.document_id)} disabled={pending || sending} />
+            </Card>
+          ) : (
+            <Action label="Запросить учебный SMS-код" icon="shield-checkmark-outline" variant="primary"
+              onPress={() => void act('signature-challenge')} disabled={pending || sending} />
+          )
         )}
         {draft.actions.includes('confirm') && !uncertain && (
           <View style={s.challenge}>
@@ -719,13 +979,13 @@ function DraftCard({
           <Action label="Отменить карточку" onPress={() => void act('cancel')} disabled={pending || sending} />
         )}
       </Card>
-      <TraceDetails id={draft.trace_id} onOpen={onOpen} stage={draft.stage} />
+      <TraceDetails id={draft.trace_id} onOpen={onOpen} stage={duplicate ? `${draft.stage}:${duplicate.document_id}` : draft.stage} />
     </>
   );
 }
 
 function Reply({
-  reply, active, updatedDraft, visible, onOpen, onStage, onStatusQuestion, onChoose, busy, onRetry,
+  reply, active, updatedDraft, visible, onOpen, onStage, onStatusQuestion, onChoose, busy, onRetry, onForecastAction,
 }: {
   reply: Response;
   active: boolean;
@@ -737,6 +997,7 @@ function Reply({
   onStatusQuestion: (draft: Draft) => void;
   onChoose: (choice: Choice) => void;
   onRetry: () => void;
+  onForecastAction?: (operation: ForecastAction, label: string) => void;
 }) {
   const { data } = reply;
   return (
@@ -752,6 +1013,9 @@ function Reply({
         </Card>
       )}
       {reply.state === 'forecast' && <ForecastCard data={data} onOpen={onOpen} />}
+      {reply.state === 'forecast' && onForecastAction && (
+        <ForecastControls data={data} busy={busy} onAction={onForecastAction} />
+      )}
       {reply.state === 'recipient_conflict' && <ConflictCard data={data} onOpen={onOpen} />}
       {reply.state === 'counterparty_check' && data.recipient && (
         <Card tone="accent">
@@ -851,7 +1115,7 @@ const starters: Starter[] = [
   },
   {
     title: 'Хватит ли после оплаты?',
-    subtitle: 'Оценить остаток и резерв',
+    subtitle: 'Сравнить даты и подготовить платёж',
     icon: 'analytics-outline',
     command: { message: forecastPrompt },
   },
@@ -864,6 +1128,10 @@ const starters: Starter[] = [
 ];
 
 async function submitCommand(command: ChatCommand, clientId: number) {
+  if ('forecast' in command) {
+    const reply = await demoRequest<Response>('/api/chat/forecast-action', { ...command.trace, ...command.forecast });
+    return { label: command.label, reply };
+  }
   if ('choice' in command) {
     const reply = await demoRequest<Response>('/api/chat/choices', { ...command.trace, choice: command.choice.id });
     return { label: command.choice.label, reply };
@@ -932,7 +1200,7 @@ function PaymentChatSession({ visible, onClose, onOpenDocument, clientId, recipi
     busy.current = true;
     shouldScroll.current = true;
     setFailure(undefined);
-    setPendingLabel('choice' in command ? command.choice.label : 'sample' in command ? command.label : command.message);
+    setPendingLabel('choice' in command ? command.choice.label : 'message' in command ? command.message : command.label);
     try {
       const turn = await submitCommand(command, clientId);
       setTurns((previous) => [...previous, turn]);
@@ -1087,6 +1355,8 @@ function PaymentChatSession({ visible, onClose, onOpenDocument, clientId, recipi
             {turns.map((turn, i) => {
               const activeChoice = turn.reply.trace_id === awaiting?.trace_id && turn.reply.version === awaiting?.version;
               const latest = i === turns.length - 1;
+              const { trace_id, version } = turn.reply;
+              const forecastTrace = latest && trace_id && version !== undefined ? { trace_id, version } : undefined;
               return (
                 <View style={s.turn} key={i}>
                   <View style={s.user}>
@@ -1099,6 +1369,9 @@ function PaymentChatSession({ visible, onClose, onOpenDocument, clientId, recipi
                     onStatusQuestion={askPaymentStatus}
                     onChoose={(choice) => { if (awaiting) void send({ choice, trace: awaiting }); }}
                     onRetry={() => { if (lastCommand) void send(lastCommand); }}
+                    onForecastAction={forecastTrace
+                      ? (forecast, label) => { void send({ forecast, label, trace: forecastTrace }); }
+                      : undefined}
                   />
                 </View>
               );
@@ -1280,6 +1553,7 @@ const s = StyleSheet.create({
     backgroundColor: colors.surface, color: colors.ink, borderWidth: 1, borderColor: colors.line, borderRadius: 9,
     minHeight: 44, padding: 10, fontFamily: Fonts.textMedium, fontSize: 17,
   },
+  invalidInput: { borderColor: colors.danger },
   conditional: { gap: 8, padding: 11, borderRadius: 11, backgroundColor: colors.paper },
   event: { gap: 4, borderTopWidth: 1, borderTopColor: colors.line, paddingTop: 8 },
   timeline: { gap: 8, padding: 10, backgroundColor: colors.paper, borderRadius: 10 },

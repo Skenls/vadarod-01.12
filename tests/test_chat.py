@@ -70,6 +70,14 @@ class ChatTests(TestCase):
         self.assertEqual(result["data"]["after_cents"], 1883000)
         self.assertNotIn(PAYEE, str(result["facts"]))
 
+    def test_repeat_uses_newly_executed_simulator_payment(self):
+        paid = payment("new", "ООО Тест", "111111111", PAYEE, "01.12.2026 22:50:41", "850.00")
+        history = self.fake_bank.documents(None, "demo", 20, 0) + [paid]
+        self.fake_bank.documents = lambda db, client, limit, offset, **kwargs: history[offset:offset + limit]
+        result = self.message("Повтори последний платёж ООО Тест")
+        self.assertEqual(result["draft"]["source_document_id"], "new")
+        self.assertEqual(result["draft"]["amount_cents"], 85_000)
+
     def test_decimal_amounts_are_not_mistaken_for_dates(self):
         for amount in ("850.50", "850,50", "10.11"):
             with self.subTest(amount=amount):

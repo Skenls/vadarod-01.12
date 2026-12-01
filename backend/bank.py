@@ -7,7 +7,8 @@ import hmac
 import json
 import re
 import sqlite3
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
+from unicodedata import normalize
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
@@ -227,6 +228,61 @@ def document(db, client_id, document_id):
     if row is None:
         raise BankError(404, "DOCUMENT_NOT_FOUND", "Документ не найден.")
     return json.loads(row[0])
+
+
+def _normalized_purpose(purpose):
+    return " ".join(normalize("NFC", purpose).casefold().split())
+
+
+def _payment_day(value):
+    if not value:
+        return None
+    try:
+        if value[2:3] == ".":
+            return datetime.strptime(value[:10], "%d.%m.%Y").date()
+        moment = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return moment.astimezone(MINSK).date() if moment.tzinfo else moment.date()
+
+
+def recent_matching_payment(db, client_id, snapshot, today):
+    """Return the newest possible duplicate from the last seven Minsk calendar dates."""
+    start = today - timedelta(days=6)
+    rows = db.execute(
+        """SELECT id, doc_date, status_id, payload FROM documents
+           WHERE client_id = ? AND doc_type = 'PAYDOCBY' AND status_id IN (17020, 17041)""",
+        (client_id,),
+    )
+    expected = {
+        ACCOUNT: snapshot["account"],
+        RECIPIENT_ACCOUNT: snapshot["recipient_account"],
+        "COMMON_COLUMNS_CONTRAGENT_IDENTIFICATION_NUMBER": snapshot["recipient_unp"],
+        "COMMON_COLUMNS_CUSTOMER_CURRENCY_CODE": "933",
+        AMOUNT: _amount(snapshot["amount_cents"]),
+    }
+    purpose = _normalized_purpose(snapshot["purpose"])
+    newest = None
+    newest_key = None
+    for document_id, document_date, status_id, payload in rows:
+        document = json.loads(payload)
+        fields = {field["enumName"]: field["value"] for field in document["attributes"]}
+        if not all(fields.get(key) == value for key, value in expected.items()):
+            continue
+        if _normalized_purpose(fields.get("PAYMENT_PURPOSE") or "") != purpose:
+            continue
+        date_field = RECEIVED if status_id == 17020 else EXECUTED
+        status_day = _payment_day(fields.get(date_field)) or _payment_day(document_date)
+        if status_day is None or not start <= status_day <= today:
+            continue
+        key = (status_day, document_date or "", document_id)
+        if newest_key is None or key > newest_key:
+            newest_key = key
+            newest = {
+                "document_id": document_id, "document_date": document_date, "status_date": status_day.isoformat(),
+                "status_id": status_id, "status_name": document["status"]["name"],
+            }
+    return newest
 
 
 def _uuid(value):

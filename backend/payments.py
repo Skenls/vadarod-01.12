@@ -8,7 +8,6 @@ import secrets
 import sqlite3
 from time import time
 from uuid import uuid4
-from zoneinfo import ZoneInfo
 
 from fastapi import HTTPException
 
@@ -121,7 +120,8 @@ def cancel_draft(db, row):
     if row["stage"] != "cancelled":
         require_pending(row)
         db.execute(
-            "UPDATE payment_drafts SET stage='cancelled', otp_digest=NULL, otp_expires_at=NULL WHERE id=?",
+            """UPDATE payment_drafts SET stage='cancelled', otp_digest=NULL, otp_expires_at=NULL,
+               otp_duplicate_document_id=NULL WHERE id=?""",
             (row["id"],),
         )
         audit(db, row["trace_id"], "draft.cancelled", row["version"])
@@ -132,20 +132,30 @@ def otp_digest(secret, draft_id, version, value):
     return hmac.digest(secret, f"{draft_id}:{version}:{value}".encode(), hashlib.sha256).hex()
 
 
-def issue_challenge(db, row, secret):
+def issue_challenge(db, row, secret, *, acknowledged_document_id=None):
     require_pending(row)
-    bank.validate_payment_fields(json.loads(row["snapshot"]))
+    snapshot = json.loads(row["snapshot"])
+    bank.validate_payment_fields(snapshot)
     if row["otp_attempts"] >= 5:
         raise HTTPException(429, "Лимит попыток исчерпан. Подготовьте новую карточку")
     if row["otp_expires_at"] and row["otp_expires_at"] > time():
         raise HTTPException(409, "Код уже выдан. Дождитесь окончания срока действия")
+    duplicate = bank.recent_matching_payment(db, row["client_id"], snapshot, datetime.now(bank.MINSK).date())
+    duplicate_id = duplicate["document_id"] if duplicate else None
+    if duplicate is not None and duplicate_id != acknowledged_document_id:
+        audit(db, row["trace_id"], "payment.duplicate_warning", row["version"],
+              document_id=duplicate_id, status_id=duplicate["status_id"])
+        return {"duplicate": duplicate, "simulation": True}
     value = f"{secrets.randbelow(10_000):04}"
     expires_at = min(time() + 120, row["expires_at"])
     db.execute(
-        """UPDATE payment_drafts SET stage='awaiting_code', otp_digest=?, otp_expires_at=?
+        """UPDATE payment_drafts SET stage='awaiting_code', otp_digest=?, otp_expires_at=?,
+           otp_duplicate_document_id=?
            WHERE id=?""",
-        (otp_digest(secret, row["id"], row["version"], value), expires_at, row["id"]),
+        (otp_digest(secret, row["id"], row["version"], value), expires_at, duplicate_id, row["id"]),
     )
+    if duplicate is not None:
+        audit(db, row["trace_id"], "payment.duplicate_acknowledged", row["version"], document_id=duplicate_id)
     audit(db, row["trace_id"], "signature.requested", row["version"])
     return {"code": value, "expires_at": expires_at, "simulation": True}
 
@@ -194,6 +204,17 @@ def approve(db, row, secret, code):
         return 422, "Учебный код неверен"
 
     snapshot = json.loads(row["snapshot"])
+    today = datetime.now(bank.MINSK).date()
+    duplicate = bank.recent_matching_payment(db, row["client_id"], snapshot, today)
+    if duplicate is not None and duplicate["document_id"] != row["otp_duplicate_document_id"]:
+        db.execute(
+            """UPDATE payment_drafts SET stage='awaiting_confirmation', otp_digest=NULL, otp_expires_at=NULL,
+               otp_duplicate_document_id=NULL WHERE id=?""",
+            (row["id"],),
+        )
+        audit(db, row["trace_id"], "confirm.rejected", row["version"], reason="duplicate_changed",
+              document_id=duplicate["document_id"])
+        return 409, "Появилось похожее поручение. Сверьте его перед запросом нового учебного кода."
     try:
         current = snapshot_current(db, row, snapshot)
     except bank.BankError as exc:
@@ -203,7 +224,8 @@ def approve(db, row, secret, code):
         current = False
     if not current:
         db.execute(
-            "UPDATE payment_drafts SET stage='stale', otp_digest=NULL, otp_expires_at=NULL WHERE id=?",
+            """UPDATE payment_drafts SET stage='stale', otp_digest=NULL, otp_expires_at=NULL,
+               otp_duplicate_document_id=NULL WHERE id=?""",
             (row["id"],),
         )
         audit(db, row["trace_id"], "preview.stale", row["version"])
@@ -211,14 +233,13 @@ def approve(db, row, secret, code):
 
     create_key, sign_key = str(uuid4()), str(uuid4())
     assertion = base64.b64encode(secrets.token_bytes(32)).decode("ascii")
-    today = datetime.now(ZoneInfo("Europe/Minsk")).date()
     bank.authorize(
         db, row["client_id"], row["id"], create_key=create_key, sign_key=sign_key,
         snapshot=snapshot, today=today, assertion=assertion,
     )
     db.execute(
         """UPDATE payment_drafts SET stage='confirmed', create_key=?, sign_key=?, assertion=?, confirmed_date=?,
-           otp_digest=NULL, otp_expires_at=NULL WHERE id=?""",
+           otp_digest=NULL, otp_expires_at=NULL, otp_duplicate_document_id=NULL WHERE id=?""",
         (create_key, sign_key, assertion, today.isoformat(), row["id"]),
     )
     audit(db, row["trace_id"], "confirm.recorded", row["version"])
