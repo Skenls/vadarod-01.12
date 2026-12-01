@@ -1,0 +1,257 @@
+import base64
+from datetime import date, datetime
+import hashlib
+import hmac
+import json
+from pathlib import Path
+import secrets
+import sqlite3
+from time import time
+from uuid import uuid4
+from zoneinfo import ZoneInfo
+
+from fastapi import HTTPException
+
+from . import bank
+from .storage import connection, encode
+
+PENDING = {"awaiting_confirmation", "awaiting_code"}
+APPROVED = {"confirmed", "created", "filled", "accepted", "executed", "declined"}
+
+
+def audit(db, trace_id, event, version=1, **result):
+    db.execute(
+        "INSERT INTO demo_events(trace_id, at, event, version, result) VALUES (?, ?, ?, ?, ?)",
+        (trace_id, time(), event, version, encode(result)),
+    )
+
+
+def get_draft(db, session, draft_id):
+    row = db.execute(
+        "SELECT * FROM payment_drafts WHERE id=? AND session=?", (draft_id, session)
+    ).fetchone()
+    if row is None:
+        raise HTTPException(404, "Карточка не найдена")
+    return row
+
+
+def public_draft(row):
+    stage = row["stage"]
+    if stage in PENDING and row["expires_at"] <= time():
+        stage = "expired"
+    elif stage == "awaiting_code" and (
+        (row["otp_expires_at"] or 0) <= time() or row["otp_attempts"] >= 5
+    ):
+        stage = "awaiting_confirmation"
+    actions = {
+        "awaiting_confirmation": ["request_signature", "cancel"],
+        "awaiting_code": ["confirm", "cancel"],
+        "confirmed": ["resume_confirmation"],
+        "created": ["resume_confirmation"],
+        "filled": ["resume_confirmation"],
+    }.get(stage, [])
+    if row["otp_attempts"] >= 5 and stage in PENDING:
+        actions = ["cancel"]
+    return {
+        "id": row["id"], "version": row["version"], "trace_id": row["trace_id"],
+        "stage": stage, "expires_at": row["expires_at"], "simulation": True,
+        "bank_status": {"accepted": 17020, "executed": 17041}.get(stage),
+        "document_id": row["document_id"], "payment": json.loads(row["snapshot"]),
+        "actions": actions,
+    }
+
+
+def check_version(row, version):
+    if row["version"] != version:
+        raise HTTPException(409, "Версия карточки изменилась")
+
+
+def require_pending(row):
+    if public_draft(row)["stage"] not in PENDING:
+        raise HTTPException(409, "Карточка больше не ожидает подтверждения")
+
+
+def otp_digest(secret, draft_id, version, value):
+    return hmac.digest(secret, f"{draft_id}:{version}:{value}".encode(), hashlib.sha256).hex()
+
+
+def issue_challenge(db, row, secret):
+    require_pending(row)
+    if row["otp_attempts"] >= 5:
+        raise HTTPException(429, "Лимит попыток исчерпан. Подготовьте новую карточку")
+    if row["otp_expires_at"] and row["otp_expires_at"] > time():
+        raise HTTPException(409, "Код уже выдан. Дождитесь окончания срока действия")
+    value = f"{secrets.randbelow(10_000):04}"
+    expires_at = min(time() + 120, row["expires_at"])
+    db.execute(
+        """UPDATE payment_drafts SET stage='awaiting_code', otp_digest=?, otp_expires_at=?
+           WHERE id=?""",
+        (otp_digest(secret, row["id"], row["version"], value), expires_at, row["id"]),
+    )
+    audit(db, row["trace_id"], "signature.requested", row["version"])
+    return {"code": value, "expires_at": expires_at, "simulation": True}
+
+
+def matches_recipient(recipient, snapshot):
+    return (
+        recipient["unp"], recipient["account"], recipient["bic"],
+        recipient["name"], recipient.get("bank"),
+    ) == (
+        snapshot["recipient_unp"], snapshot["recipient_account"], snapshot["recipient_bic"],
+        snapshot["recipient_name"], snapshot.get("recipient_bank_name"),
+    )
+
+
+def snapshot_current(db, row, snapshot):
+    client_id = row["client_id"]
+    amount, revision = bank.account_state(db, client_id, snapshot["account"])
+    directory = bank.counterparties(db, client_id, unp=snapshot["recipient_unp"])
+    matches = [
+        item for item in directory
+        if matches_recipient(item, snapshot)
+        and (snapshot.get("recipient_id") is None or str(item["counterparty_id"]) == str(snapshot["recipient_id"]))
+    ]
+    return (
+        revision == snapshot["balance_revision"]
+        and amount == snapshot["balance_cents"]
+        and amount - snapshot["amount_cents"] >= snapshot["reserve_cents"]
+        and len(matches) == 1
+    )
+
+
+def approve(db, row, secret, code):
+    """Return a displayable error after committing failed attempts or a stale snapshot."""
+    if row["stage"] in APPROVED:
+        return None
+    require_pending(row)
+    if code is None:
+        return 422, "Введите учебный код"
+    if row["otp_attempts"] >= 5:
+        return 429, "Лимит попыток исчерпан. Подготовьте новую карточку"
+    if not row["otp_expires_at"] or row["otp_expires_at"] <= time():
+        return 409, "Срок учебного кода истёк. Запросите новый"
+    if not hmac.compare_digest(row["otp_digest"], otp_digest(secret, row["id"], row["version"], code)):
+        db.execute("UPDATE payment_drafts SET otp_attempts=otp_attempts+1 WHERE id=?", (row["id"],))
+        audit(db, row["trace_id"], "confirm.rejected", row["version"], reason="invalid_code")
+        return 422, "Учебный код неверен"
+
+    snapshot = json.loads(row["snapshot"])
+    try:
+        current = snapshot_current(db, row, snapshot)
+    except bank.BankError as exc:
+        if exc.status >= 500:
+            audit(db, row["trace_id"], "bank.result", row["version"], operation="recheck", status=exc.status)
+            return 503, "Проверка банка недоступна. Повторите подтверждение"
+        current = False
+    if not current:
+        db.execute(
+            "UPDATE payment_drafts SET stage='stale', otp_digest=NULL, otp_expires_at=NULL WHERE id=?",
+            (row["id"],),
+        )
+        audit(db, row["trace_id"], "preview.stale", row["version"])
+        return 409, "Реквизиты или доступный остаток изменились. Подготовьте новую карточку"
+
+    create_key, sign_key = str(uuid4()), str(uuid4())
+    assertion = base64.b64encode(secrets.token_bytes(32)).decode("ascii")
+    today = datetime.now(ZoneInfo("Europe/Minsk")).date()
+    bank.authorize(
+        db, row["client_id"], row["id"], create_key=create_key, sign_key=sign_key,
+        snapshot=snapshot, today=today, assertion=assertion,
+    )
+    db.execute(
+        """UPDATE payment_drafts SET stage='confirmed', create_key=?, sign_key=?, assertion=?, confirmed_date=?,
+           otp_digest=NULL, otp_expires_at=NULL WHERE id=?""",
+        (create_key, sign_key, assertion, today.isoformat(), row["id"]),
+    )
+    audit(db, row["trace_id"], "confirm.recorded", row["version"])
+    return None
+
+
+def create_body(actor):
+    return {"docType": "PAYDOCBY", "serviceType": "MOBILE_CLIENT", "customerCreatorId": actor}
+
+
+def sign_body(row, actor):
+    return {"signerId": actor, "signType": "OTP_SMS", "signature": row["assertion"]}
+
+
+def advance(path: Path, session, draft_id, actor, *, delay):
+    """Commit each bank step with its progress marker so a retry resumes at that step."""
+    for expected in ("confirmed", "created", "filled"):
+        try:
+            with connection(path, write=True) as db:
+                row = get_draft(db, session, draft_id)
+                if row["stage"] != expected:
+                    continue
+                client = row["client_id"]
+                snapshot = json.loads(row["snapshot"])
+                trace, version = row["trace_id"], row["version"]
+                if expected == "confirmed":
+                    audit(db, trace, "bank.call", version, operation="create")
+                    result = bank.create(db, client, create_body(actor), row["create_key"], authorization_id=draft_id)
+                    document_id = result["id"]
+                    attributes = bank.payment_attributes(
+                        snapshot, document_id,
+                        today=date.fromisoformat(row["confirmed_date"]),
+                    )
+                    db.execute(
+                        "UPDATE payment_drafts SET stage='created', document_id=?, attributes=? WHERE id=?",
+                        (document_id, encode(attributes), draft_id),
+                    )
+                    audit(db, trace, "bank.result", version, operation="create", status=201, document_id=document_id)
+                elif expected == "created":
+                    document_id = row["document_id"]
+                    audit(db, trace, "bank.call", version, operation="patch", document_id=document_id)
+                    bank.patch(db, client, document_id, json.loads(row["attributes"]), authorization_id=draft_id)
+                    db.execute("UPDATE payment_drafts SET stage='filled' WHERE id=?", (draft_id,))
+                    audit(db, trace, "bank.result", version, operation="patch", status=200, document_id=document_id)
+                else:
+                    document_id = row["document_id"]
+                    audit(db, trace, "bank.call", version, operation="sign", document_id=document_id)
+                    bank.sign(
+                        db, client, document_id, sign_body(row, actor), row["sign_key"],
+                        authorization_id=draft_id, expected_attributes=json.loads(row["attributes"]),
+                        reserve_cents=snapshot["reserve_cents"],
+                    )
+                    db.execute(
+                        "UPDATE payment_drafts SET stage='accepted', execute_at=?, assertion=NULL WHERE id=?",
+                        (time() + delay, draft_id),
+                    )
+                    audit(db, trace, "bank.result", version, operation="sign", status=200, document_id=document_id)
+                    audit(db, trace, "sign.accepted", version, document_id=document_id, bank_status=17020)
+        except (bank.BankError, OSError, sqlite3.Error) as exc:
+            with connection(path, write=True) as db:
+                row = get_draft(db, session, draft_id)
+                if row["stage"] == expected:
+                    status = getattr(exc, "status", 503)
+                    operation = {"confirmed": "create", "created": "patch", "filled": "sign"}[expected]
+                    audit(db, row["trace_id"], "bank.call", row["version"], operation=operation)
+                    audit(db, row["trace_id"], "bank.result", row["version"], operation=operation, status=status)
+                    if status < 500:
+                        db.execute("UPDATE payment_drafts SET stage='stale', assertion=NULL WHERE id=?", (draft_id,))
+            raise HTTPException(503 if getattr(exc, "status", 503) >= 500 else 409,
+                                "Операция остановлена. Проверьте состояние карточки") from exc
+    with connection(path) as db:
+        return public_draft(get_draft(db, session, draft_id))
+
+
+def settle_due(path: Path):
+    with connection(path, write=True) as db:
+        rows = db.execute(
+            "SELECT * FROM payment_drafts WHERE stage='accepted' AND execute_at<=? ORDER BY execute_at LIMIT 20",
+            (time(),),
+        ).fetchall()
+        for row in rows:
+            try:
+                db.execute("SAVEPOINT settle_payment")
+                bank.settle(db, row["client_id"], row["document_id"])
+                db.execute("UPDATE payment_drafts SET stage='executed' WHERE id=?", (row["id"],))
+                audit(db, row["trace_id"], "payment.executed", row["version"],
+                      document_id=row["document_id"], bank_status=17041)
+            except (bank.BankError, sqlite3.Error) as exc:
+                db.execute("ROLLBACK TO settle_payment")
+                db.execute("UPDATE payment_drafts SET execute_at=? WHERE id=?", (time() + 5, row["id"]))
+                audit(db, row["trace_id"], "bank.result", row["version"], operation="settle",
+                      status=getattr(exc, "status", 503), document_id=row["document_id"])
+            finally:
+                db.execute("RELEASE settle_payment")
