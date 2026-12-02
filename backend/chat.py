@@ -297,16 +297,19 @@ def _public_history(item):
 
 INTENT_DESCRIPTIONS = {
     "balance": "текущий доступный остаток на счёте, например «Остаток»",
-    "find_transactions": "найти уже исполненный платёж или посмотреть историю",
+    "find_transactions": "найти исполненный платёж конкретному названному получателю в архиве",
     "history": "подготовить повтор прошлого платежа, в том числе с новой суммой",
     "saved_recipient": "подготовить новый платёж, даже если получатель или сумма ещё не указаны",
     "check_recipient": "сверить реквизиты контрагента по локальному справочнику без подготовки платежа",
     "forecast": "предполагаемый остаток, хватит ли денег после расходов или до указанного срока",
-    "explain": "почему предыдущий ответ или решение получились такими",
-    "payment_status": "состояние текущего платежа или вопрос о зачислении получателю",
+    "explain": "почему предыдущий ответ или решение ассистента получились такими",
+    "payment_status": "состояние текущей платёжной карточки или дошёл ли этот платёж до получателя",
     "confirmation": "отдельное подтверждение или отмена, например «да», «нет» или «отмени»",
     "continue": "пользователь сообщает недостающие данные для указанного незавершённого запроса",
-    "unknown": "вне перечисленных задач или намерение неясно",
+    "archive": "вопрос о данных клиента, включая последние транзакции, кому платил, "
+               "поиск по сумме или назначению, документы, сводки, сравнения и уточнения к ним",
+    "free": "приветствие, свободная беседа, общие вопросы без обращения к данным клиента",
+    "unknown": "неясное намерение со ссылкой на более ранний запрос в этой переписке",
 }
 CONTEXT_INTENT_DESCRIPTIONS = {
     **INTENT_DESCRIPTIONS,
@@ -353,8 +356,16 @@ def _llm_max_tokens(default: int = 512) -> int:
         return default
 
 
+def _mask_account_numbers(text):
+    return re.sub(r"\bBY\d{2}[A-Z]{4}(?:\s?[A-Z0-9]){20}\b",
+                  lambda match: _mask(match[0].replace(" ", "")), text, flags=re.I)
+
+
 def _mask_llm_text(text: str) -> str:
-    return re.sub(r"(?<!\d)\d{4}(?!\d)", "<число>", text or "")
+    known_number = rf"{DATE}|\b{MONTH}\s+\d{{4}}\b|\b\d{{4}}(?=\s+(?:{MONEY_UNIT}|год(?:а|у|ом|е)?)\b)"
+    pattern = rf"(?P<known>(?<!\d)(?:{known_number})(?!\d))|(?<!\d)\d{{4}}(?!\d)"
+    return re.sub(pattern, lambda match: match["known"] or "<число>",
+                  _mask_account_numbers(text or ""), flags=re.I)
 
 
 def _call_local_llm(url, request, *, model_key=None, timeout=None, max_bytes=32768):
@@ -413,7 +424,7 @@ def _format_turn_line(item):
         parts.append(f"итог_прогноза={_format_money(snap['horizon_balance_cents'])} BYN")
     if snap.get("max_payment_cents") is not None:
         parts.append(f"предел={_format_money(snap['max_payment_cents'])} BYN")
-    facts_text = ", ".join(parts) if parts else "без доп. полей"
+    facts_text = _mask_account_numbers(", ".join(parts)) if parts else "без доп. полей"
     query_text = _mask_llm_text(item.get("user_message") or "")
     reply_text = _mask_llm_text(item.get("assistant_message") or "")
     return (
@@ -452,7 +463,7 @@ def _format_llm_history(history, *, ctx_size=None):
 
 
 def classify_message(url, message, *, pending_intent=None, history=None, model_name="qwen3:4b", model_key=None):
-    del history
+    last_was_archive = bool(history and history[-1].get("intent") == "archive")
     schema = {
         "type": "object",
         "properties": {"intent": {"type": "string", "enum": list(INTENT_DESCRIPTIONS)}},
@@ -466,7 +477,10 @@ def classify_message(url, message, *, pending_intent=None, history=None, model_n
                 "Если намерение незавершено и реплика только добавляет сведения "
                 "(например, «850 BYN», «для ООО Пример», «за ноябрь» или «назначение: оплата»), "
                 "выбери continue, даже если явно сообщено только одно поле. "
-                "Без незавершённого намерения continue исключён. Самостоятельный новый запрос имеет приоритет."
+                "Без незавершённого намерения continue исключён. Самостоятельный новый запрос имеет приоритет. "
+                "Выбирай archive для вопросов о данных клиента без точечного поиска по названному получателю "
+                "и free для разговора без данных. "
+                + ("Для короткого уточнения к предыдущему ответу по архиву выбирай archive." if last_was_archive else "")
             )},
             {"role": "user", "content": _mask_llm_text(message)},
         ],
@@ -477,6 +491,8 @@ def classify_message(url, message, *, pending_intent=None, history=None, model_n
     if not isinstance(result, dict) or result.keys() != {"intent"}:
         return None
     intent = result["intent"]
+    if intent == "unknown" and not is_explicit_context_reference(message, intent):
+        return "free"
     return intent if isinstance(intent, str) and intent in INTENT_DESCRIPTIONS else None
 
 

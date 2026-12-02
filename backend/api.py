@@ -23,7 +23,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from . import bank, bank_gateway, chat, payments, speech
+from . import bank, bank_gateway, chat, chat_read, payments, speech
 from .storage import connection, encode, initialize
 
 COOKIE = "vadarod_demo"
@@ -441,7 +441,7 @@ def create_app(path: Path | None = None, *, settle_delay=2.0):
         )
 
     def run_chat(db, session, client, *, message="", account=None, trace_id=None, version=None, choice=None,
-                 intent=None, forecast_action=None, reasoning_plan=None):
+                 intent=None, forecast_action=None, reasoning_plan=None, read_result=None):
         if intent == "payment_status":
             if trace_id is not None:
                 trace_row(db, session, trace_id)
@@ -483,7 +483,9 @@ def create_app(path: Path | None = None, *, settle_delay=2.0):
                     row["account"]: json.loads(row["events"])
                     for row in db.execute("SELECT account, events FROM forecast_plans WHERE session=?", (session,))
                 }
-                if reasoning_plan is not None:
+                if read_result is not None:
+                    result = read_result
+                elif reasoning_plan is not None:
                     result = chat.execute_context_turn(
                         db, client, message, reasoning_plan,
                         account=account, forecast_events=session_plans,
@@ -521,7 +523,10 @@ def create_app(path: Path | None = None, *, settle_delay=2.0):
                 "UPDATE chat_traces SET version=?, facts=?, context=? WHERE id=?",
                 (step, encode(json.loads(previous["facts"]) + facts), context_json, current_id),
             )
-        payments.audit(db, current_id, "chat.result", step, summary=result["message"])
+        summary = result["message"]
+        if read_result is not None:
+            summary = "Ответ по данным текущего профиля" if result["data"] else "Свободный ответ ассистента"
+        payments.audit(db, current_id, "chat.result", step, summary=summary)
         bank_requests = {}
         for fact in facts:
             event = fact.get("event")
@@ -603,8 +608,17 @@ def create_app(path: Path | None = None, *, settle_delay=2.0):
             intent in {"continue", "explain", "payment_status"}
             or chat.is_context_reply(body.message, pending_intent)
         )
+        read_result = None
+        if intent in {"free", "archive"} and not continuing_trace:
+            read_result = chat_read.respond(
+                path, existing_session["client_id"] if existing_session else client_id,
+                body.message, session_history, intent=intent, account=body.account,
+                url=model_url, model_name=model_name, model_key=model_key,
+            )
+            if read_result is None:
+                intent = None
         reasoning_plan = None
-        if intent is not None and session_history and not continuing_trace and (
+        if intent not in {None, "free", "archive"} and session_history and not continuing_trace and (
             intent in {"context_recall", "context_modify"}
             or chat.is_explicit_context_reference(body.message, intent)
         ):
@@ -613,7 +627,9 @@ def create_app(path: Path | None = None, *, settle_delay=2.0):
                 intent_hint=intent, model_name=model_name, model_key=model_key,
             )
         with connection(path, write=True) as db:
-            session, client = session_for(db, request, response if body.client_id is None else None)
+            session, client = session_for(
+                db, request, response if body.client_id is None and existing_session is None else None,
+            )
             if body.client_id is not None and client != body.client_id:
                 raise HTTPException(409, "Демо-профиль изменился. Обновите страницу")
             if intent is None:
@@ -629,7 +645,8 @@ def create_app(path: Path | None = None, *, settle_delay=2.0):
             else:
                 return run_chat(db, session, client, message=body.message, account=body.account,
                                 trace_id=body.trace_id if continuing_trace else None,
-                                version=body.version, intent=intent, reasoning_plan=reasoning_plan)
+                                version=body.version, intent=intent, reasoning_plan=reasoning_plan,
+                                read_result=read_result)
         raise HTTPException(503, message)
 
     @app.post("/api/speech/transcribe")

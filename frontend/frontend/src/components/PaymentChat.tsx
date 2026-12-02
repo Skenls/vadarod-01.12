@@ -650,6 +650,9 @@ const eventNames: Record<string, string> = {
   'forecast.plan_removed': 'Событие плана удалено',
   'forecast.prepare': 'Данные прогноза перепроверены для черновика',
   'context.reasoning_chain': 'Цепочка рассуждений по контексту диалога',
+  'chat.read.completed': 'Выборка данных выполнена',
+  'chat.read.rejected': 'Запрос к данным отклонён',
+  'chat.read.source': 'Исходный документ',
   'payment.ineligible_request': 'Команда требует уточнения', 'payment.unsupported_parameters': 'Неподдерживаемые параметры платежа',
 };
 
@@ -660,9 +663,9 @@ function ReasoningChainCard({ chain }: { chain: ReasoningChain }) {
   return (
     <Card tone="accent">
       <View style={s.inline}>
-        <View style={s.cardIcon}><SvgIcons.AiStarsIcon width={19} height={19} accessible={false} /></View>
+        <View style={s.cardIcon}><Ionicons name="link-outline" size={19} color={colors.teal} accessible={false} /></View>
         <View style={s.flex}>
-          <Text style={s.cardTitle}>Цепочка рассуждений</Text>
+          <Text style={s.cardTitle}>Цепь рассуждений</Text>
           <Text style={s.small}>
             Окно {windowLabel} · {chain.history_turns_count} сообщ. в памяти
           </Text>
@@ -753,7 +756,7 @@ function AuditRow({ entry, onOpen }: { entry: AuditEntry; onOpen: OpenDocument }
           )}
         </>
       )}
-      {entry.event === 'history.selected' && <Source id={doc} onOpen={onOpen} />}
+      {['history.selected', 'chat.read.source'].includes(entry.event ?? '') && <Source id={doc} onOpen={onOpen} />}
     </View>
   );
 }
@@ -1102,6 +1105,11 @@ function Reply({
     <View style={s.assistant}>
       <Text style={s.actor}>Ассистент</Text>
       <View style={s.bubble}><Text style={s.body} accessibilityLiveRegion="polite">{reply.message}</Text></View>
+      {reply.state === 'assistant_answer' && reply.actions.map(({ type, document_id }) => (
+        type === 'open_document' && document_id != null
+          ? <Source key={document_id} id={document_id} onOpen={onOpen} label={`Открыть документ № ${document_id}`} />
+          : null
+      ))}
       {data.reasoning_chain && <ReasoningChainCard chain={data.reasoning_chain} />}
       {reply.state === 'balance' && (
         <Card tone="accent">
@@ -1264,7 +1272,8 @@ function PaymentChatSession({ visible, onClose, onOpenDocument, clientId, recipi
   const [restoreAttempt, setRestoreAttempt] = useState(0);
   const [input, setInput] = useState('');
   const [awaiting, setAwaiting] = useState<Trace>();
-  const [pendingLabel, setPendingLabel] = useState('');
+  const [pending, setPending] = useState<{ label: string; usesModel: boolean }>();
+  const pendingLabel = pending?.label ?? '';
   const [failure, setFailure] = useState<{ message: string; command?: ChatCommand }>();
   const [lastCommand, setLastCommand] = useState<ChatCommand>();
   const [termsExpanded, setTermsExpanded] = useState(false);
@@ -1303,7 +1312,10 @@ function PaymentChatSession({ visible, onClose, onOpenDocument, clientId, recipi
     busy.current = true;
     shouldScroll.current = true;
     setFailure(undefined);
-    setPendingLabel('choice' in command ? command.choice.label : 'message' in command ? command.message : command.label);
+    setPending({
+      label: 'choice' in command ? command.choice.label : 'message' in command ? command.message : command.label,
+      usesModel: 'message' in command || 'sample' in command,
+    });
     try {
       const turn = await submitCommand(command, clientId);
       setTurns((previous) => [...previous, turn]);
@@ -1325,7 +1337,7 @@ function PaymentChatSession({ visible, onClose, onOpenDocument, clientId, recipi
       setFailure({ message: errorMessage(error), command: lostContext ? undefined : command });
     } finally {
       busy.current = false;
-      setPendingLabel('');
+      setPending(undefined);
     }
   }
 
@@ -1523,8 +1535,16 @@ function PaymentChatSession({ visible, onClose, onOpenDocument, clientId, recipi
                   <Text style={s.userText}>{pendingLabel}</Text>
                 </View>
                 <View style={s.loading} accessibilityLiveRegion="polite">
-                  <ActivityIndicator size="small" color={C.primary} />
-                  <Text style={s.small}>Проверяю данные…</Text>
+                  {pending?.usesModel && (
+                    <View style={s.inline}>
+                      <Ionicons name="link-outline" size={16} color={colors.teal} accessible={false} />
+                      <Text style={s.small}>Цепь рассуждений</Text>
+                    </View>
+                  )}
+                  <View style={s.inline}>
+                    <ActivityIndicator size="small" color={C.primary} />
+                    <Text style={s.small}>{pending?.usesModel ? 'Обрабатываю запрос…' : 'Проверяю данные…'}</Text>
+                  </View>
                 </View>
               </View>
             ) : null}
@@ -1718,7 +1738,7 @@ const s = StyleSheet.create({
   details: { gap: 8 },
   auditRow: { borderTopWidth: 1, borderTopColor: colors.line, paddingTop: 9, gap: 4 },
   errorText: { fontFamily: Fonts.textMedium, color: colors.danger, fontSize: 13, lineHeight: 19 },
-  loading: { flexDirection: 'row', alignItems: 'center', gap: 8, alignSelf: 'flex-start', padding: 10 },
+  loading: { gap: 8, alignSelf: 'flex-start', padding: 10 },
   composerArea: {
     backgroundColor: colors.surface, paddingHorizontal: 14, paddingTop: 9, gap: 7,
     borderTopColor: colors.line, borderTopWidth: 1,
