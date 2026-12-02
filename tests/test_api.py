@@ -193,6 +193,53 @@ class ArchiveFlowTests(unittest.TestCase):
         self.assertIn(500, [event.get("status") for event in trace["events"]])
         self.assertNotIn(draft["payment"]["recipient_account"], str(trace))
 
+    def test_expired_code_wrong_version_and_changed_balance_block_bank_write(self):
+        from backend.storage import connection
+
+        draft = self.preview(20095193)["data"]["draft"]
+        path = f"/api/drafts/{draft['id']}"
+        version = {"version": draft["version"]}
+        code = self.http.post(f"{path}/signature-challenge", json=version).json()["code"]
+        wrong_version = self.http.post(f"{path}/confirm", json={"version": draft["version"] + 1, "code": code})
+        self.assertEqual(wrong_version.status_code, 409)
+        with connection(self.path, write=True) as db:
+            db.execute("UPDATE payment_drafts SET otp_expires_at=0 WHERE id=?", (draft["id"],))
+        expired = self.http.post(f"{path}/confirm", json={**version, "code": code})
+        self.assertEqual(expired.status_code, 409)
+        self.assertIn("истёк", expired.json()["detail"])
+        renewed = self.http.post(f"{path}/signature-challenge", json=version).json()["code"]
+        with connection(self.path, write=True) as db:
+            db.execute("UPDATE accounts SET balance_cents=balance_cents-1, revision=revision+1 WHERE number=?",
+                       (draft["payment"]["account"],))
+        stale = self.http.post(f"{path}/confirm", json={**version, "code": renewed})
+        self.assertEqual(stale.status_code, 409)
+        self.assertEqual(self.http.get(path).json()["stage"], "stale")
+        self.assertEqual(len(self.http.get("/api/documents?limit=100").json()["documents"]), 6)
+
+    def test_confirm_and_cancel_have_one_winner(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+
+        draft = self.preview(20095193)["data"]["draft"]
+        path = f"/api/drafts/{draft['id']}"
+        version = {"version": draft["version"]}
+        code = self.http.post(f"{path}/signature-challenge", json=version).json()["code"]
+        start = Barrier(2)
+
+        def post(action, body):
+            start.wait(timeout=5)
+            return self.http.post(f"{path}/{action}", json=body)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            confirmation = pool.submit(post, "confirm", {**version, "code": code})
+            cancellation = pool.submit(post, "cancel", version)
+            signed, cancelled = confirmation.result().status_code, cancellation.result().status_code
+        self.assertIn((signed, cancelled), {(200, 409), (409, 200)})
+        stage = self.http.get(path).json()["stage"]
+        self.assertEqual(stage, "accepted" if signed == 200 else "cancelled")
+        self.assertEqual(len(self.http.get("/api/documents?limit=100").json()["documents"]),
+                         7 if signed == 200 else 6)
+
     def test_conflict_and_session_isolation(self):
         result = self.preview(20095197)
         self.assertEqual(result["state"], "recipient_conflict", result["message"])

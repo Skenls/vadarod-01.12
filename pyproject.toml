@@ -3,7 +3,4 @@ name = "vadarod-backend"
 version = "0.1.0"
 description = "Local payment assistant simulator"
 requires-python = ">=3.12"
-dependencies = ["fastapi", "pydantic", "starlette", "uvicorn"]
-
-[dependency-groups]
-dev = ["httpx2"]
+dependencies = ["fastapi", "httpx2", "pydantic", "starlette", "uvicorn"]

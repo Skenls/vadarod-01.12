@@ -53,6 +53,18 @@ class ChatTests(TestCase):
         )
         self.enterContext(patch.object(chat, "bank", self.fake_bank))
 
+        def bank_read(operation):
+            def read(*args, request_id, **kwargs):
+                return getattr(self.fake_bank, operation)(*args, **kwargs)
+
+            return read
+
+        fake_gateway = SimpleNamespace(**{
+            operation: bank_read(operation)
+            for operation in ("profile", "balance", "counterparties", "documents")
+        })
+        self.enterContext(patch.object(chat.bank_gateway, "active_gateway", return_value=fake_gateway))
+
     def message(self, message, *, intent=None, **kwargs):
         pending = (kwargs.get("context") or {}).get("intent")
         return chat.handle_chat(

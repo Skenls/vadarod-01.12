@@ -90,6 +90,7 @@ type ProjectionRow = {
   amount_cents: number;
   balance_cents: number;
   source: string;
+  document_id?: number;
 };
 type Projection = {
   trajectory: ProjectionRow[];
@@ -97,6 +98,8 @@ type Projection = {
   horizon_balance_cents: number;
   first_zero_shortfall_date: string | null;
   first_reserve_shortfall_date: string | null;
+  zero_shortfall_cents?: number;
+  reserve_shortfall_cents?: number;
 };
 type PlanEvent = { id: string; date: string; amount_cents: number; kind: 'expense' | 'receipt' };
 type ForecastAction =
@@ -106,6 +109,7 @@ type ForecastAction =
   | { operation: 'remove'; event_id: string };
 type Forecast = {
   today?: string;
+  payment_day?: string | null;
   horizon?: string | null;
   horizon_balance_cents?: number;
   base_horizon_balance_cents?: number;
@@ -141,8 +145,10 @@ type Forecast = {
     conditional_later?: Projection | null;
   };
 };
-type AuditEntry = Calculation & {
+type AuditEntry = Calculation & Pick<Forecast, 'today' | 'payment_day' | 'horizon' | 'horizon_balance_cents' | 'base_horizon_balance_cents'
+  | 'calendar_status' | 'trajectory' | 'conditional'> & {
   event?: string;
+  version?: number;
   operation?: string;
   at?: number;
   status?: number;
@@ -157,10 +163,8 @@ type AuditEntry = Calculation & {
   historical_account?: string;
   directory?: { recipient_id: number; account: string }[];
   model?: string;
-  horizon?: string;
-  horizon_balance_cents?: number;
 };
-type Explanation = { trace_id: string; facts: AuditEntry[]; events: AuditEntry[]; payment_status?: PaymentStatus };
+type Explanation = { trace_id: string; summary?: string; facts: AuditEntry[]; events: AuditEntry[]; payment_status?: PaymentStatus };
 type ChatData = Calculation & Forecast & Partial<Explanation> & {
   account?: string;
   observed_at?: string;
@@ -284,7 +288,7 @@ function forecastSource(kind: string | undefined, source: string) {
   return forecastSources[source] ?? 'Плановое списание';
 }
 
-function Trajectory({ rows }: { rows: ProjectionRow[] }) {
+function Trajectory({ rows, onOpen }: { rows: ProjectionRow[]; onOpen?: OpenDocument }) {
   return (
     <View style={s.timeline}>
       {rows.map((row, i) => (
@@ -295,6 +299,7 @@ function Trajectory({ rows }: { rows: ProjectionRow[] }) {
             {row.kind !== 'opening' && (
               <Text style={s.small}>{row.kind === 'receipt' ? '+' : '−'}{money(Math.abs(row.amount_cents))}</Text>
             )}
+            {onOpen && <Source id={row.document_id} onOpen={onOpen} label="Открыть исходный платёж" />}
           </View>
           <Text style={s.fieldValue}>{money(row.balance_cents)}</Text>
         </View>
@@ -497,12 +502,15 @@ function ComparisonProjection({ label, data }: { label: string; data: Projection
 
 function ForecastCard({ data, onOpen }: { data: ChatData; onOpen: OpenDocument }) {
   const calendarKnown = data.calendar_status ? data.calendar_status !== 'unavailable' : Boolean(data.events?.length);
+  const afterLabel = data.payment_day && data.payment_day !== data.today
+    ? `Остаток после расхода · ${day(data.payment_day)}`
+    : data.amount_cents ? 'Сразу после предполагаемого расхода' : 'Доступный остаток';
   return (
     <Card tone="accent">
       <Text style={s.cardTitle}>{data.horizon ? `Прогноз до ${day(data.horizon)}` : 'Прогноз остатка'}</Text>
       <Field label="Счёт прогноза" value={data.forecast_account} />
       {data.after_cents !== undefined && <Text style={s.bigAmount}>{money(data.after_cents)}</Text>}
-      <Text style={s.small}>Сразу после предполагаемого расхода</Text>
+      <Text style={s.small}>{afterLabel}</Text>
       <Amount label="Доступно сейчас" cents={data.balance_cents} />
       <Amount label="Предполагаемый расход" cents={data.amount_cents} />
       <Amount label="Заданный резерв" cents={data.reserve_cents} />
@@ -521,7 +529,7 @@ function ForecastCard({ data, onOpen }: { data: ChatData; onOpen: OpenDocument }
       )}
       {data.calendar_status === 'empty' && <Text style={s.small}>В заданном плане нет списаний на этот период.</Text>}
       {data.hold_link_unknown && <Text style={s.small}>Связь между планом и текущими банковскими резервами неизвестна.</Text>}
-      {data.trajectory?.length ? <Trajectory rows={data.trajectory} /> : null}
+      {data.trajectory?.length ? <Trajectory rows={data.trajectory} onOpen={onOpen} /> : null}
       {!calendarKnown && data.horizon && <Text style={s.small}>Для оценки всего периода добавьте даты и суммы будущих списаний.</Text>}
       {data.conditional && (
         <View style={s.conditional}>
@@ -536,15 +544,11 @@ function ForecastCard({ data, onOpen }: { data: ChatData; onOpen: OpenDocument }
             label="Первое нарушение резерва"
             value={data.conditional.first_reserve_shortfall_date ? day(data.conditional.first_reserve_shortfall_date) : undefined}
           />
-          <Trajectory rows={data.conditional.trajectory} />
+          <Amount label="Нехватка до нуля" cents={data.conditional.zero_shortfall_cents || undefined} />
+          <Amount label="Нехватка до резерва" cents={data.conditional.reserve_shortfall_cents || undefined} />
+          <Trajectory rows={data.conditional.trajectory} onOpen={onOpen} />
         </View>
       )}
-      {data.events?.map((event, i) => (
-        <View key={i} style={s.event}>
-          <Field label={`${day(event.date)} · ${forecastSource(event.kind, event.source)}`} value={money(event.amount_cents)} />
-          <Source id={event.document_id} onOpen={onOpen} label="Открыть исходный платёж" />
-        </View>
-      ))}
       {!!data.recurring_estimates?.length && (
         <View style={s.conditional}>
           <Text style={s.cardTitle}>Оценка регулярных списаний</Text>
@@ -617,6 +621,7 @@ const eventNames: Record<string, string> = {
   'sign.awaiting_second_signature': 'Ожидает вторую подпись',
   'payment.executed': 'Исполнен в симуляции', 'payment.declined': 'Отклонён банком', 'draft.cancelled': 'Карточка отменена',
   'input.invalid': 'Ввод требует исправления', 'intent.unknown': 'Запрос требует уточнения',
+  'intent.model_unavailable': 'Локальная модель недоступна',
   'intent.local_model': 'Намерение распознано локальной моделью', 'clarification.invalid_choice': 'Вариант недоступен',
   'payment.missing_fields': 'Не заполнены обязательные поля', 'account.unavailable': 'Счёт недоступен',
   'payment.structure_invalid': 'Поручение не прошло проверку структуры',
@@ -631,6 +636,7 @@ const eventNames: Record<string, string> = {
 function AuditRow({ entry, onOpen }: { entry: AuditEntry; onOpen: OpenDocument }) {
   const status = entry.http_status ?? entry.status;
   const doc = entry.document_id ?? entry.source_document_id;
+  const futurePayment = entry.payment_day && entry.payment_day !== entry.today ? entry.payment_day : undefined;
   return (
     <View style={s.auditRow}>
       <Text style={s.fieldValue}>{entry.event ? (eventNames[entry.event] ?? entry.event) : 'Ошибка запроса'}</Text>
@@ -638,6 +644,7 @@ function AuditRow({ entry, onOpen }: { entry: AuditEntry; onOpen: OpenDocument }
         {[
           entry.operation && (operations[entry.operation] ?? entry.operation),
           entry.at && time(entry.at),
+          entry.version && `Версия ${entry.version}`,
           status && `HTTP ${status}`,
           entry.bank_status && `Статус ${entry.bank_status}`,
           doc && `Документ № ${doc}`,
@@ -649,13 +656,33 @@ function AuditRow({ entry, onOpen }: { entry: AuditEntry; onOpen: OpenDocument }
       <Field label="Баланс получен" value={entry.observed_at ? momentFormat.format(new Date(entry.observed_at)) : undefined} />
       <Field label="Счёт в истории" value={entry.historical_account} />
       {entry.directory?.map((record) => <Field key={record.recipient_id} label={`Справочник · № ${record.recipient_id}`} value={record.account} />)}
-      {entry.after_cents !== undefined && entry.balance_cents !== undefined && entry.amount_cents !== undefined ? (
+      {futurePayment ? (
+        <Amount label={`Остаток после расхода · ${day(futurePayment)}`} cents={entry.after_cents} />
+      ) : entry.after_cents !== undefined && entry.balance_cents !== undefined && entry.amount_cents !== undefined ? (
         <Text style={s.small}>{money(entry.balance_cents)} − {money(entry.amount_cents)} = {money(entry.after_cents)}</Text>
       ) : (
         <Amount label={entry.event === 'history.selected' ? 'Сумма документа' : 'Доступно'} cents={entry.balance_cents ?? entry.amount_cents} />
       )}
       <Amount label="Заданный резерв" cents={entry.reserve_cents} />
-      <Amount label="К концу периода" cents={entry.horizon_balance_cents} />
+      {entry.event === 'forecast.calculated' && (
+        <>
+          {entry.horizon && entry.calendar_status === 'unavailable' && (
+            <Text style={s.small}>План на запрошенный период недоступен. Остаток к этой дате неизвестен.</Text>
+          )}
+          {entry.calendar_status === 'available' && (
+            <>
+              <Amount label="По известным списаниям" cents={entry.base_horizon_balance_cents ?? entry.horizon_balance_cents} />
+              {!!entry.trajectory?.length && <Trajectory rows={entry.trajectory} onOpen={onOpen} />}
+            </>
+          )}
+          {entry.conditional && (
+            <>
+              <Amount label="Остаток с учётом допущений" cents={entry.conditional.horizon_balance_cents} />
+              <Trajectory rows={entry.conditional.trajectory} onOpen={onOpen} />
+            </>
+          )}
+        </>
+      )}
       {entry.event === 'history.selected' && <Source id={doc} onOpen={onOpen} />}
     </View>
   );
@@ -667,6 +694,7 @@ function Audit({ data, onOpen }: { data: Explanation; onOpen: OpenDocument }) {
   return (
     <Card>
       <Text style={s.cardTitle}>Как получен результат</Text>
+      {data.summary && !data.payment_status && <Text style={s.body}>{data.summary}</Text>}
       {data.payment_status && (
         <>
           <Text style={s.body}>{data.payment_status.message}</Text>
@@ -1237,7 +1265,8 @@ function PaymentChatSession({ visible, onClose, onOpenDocument, clientId, recipi
     const message = input.trim();
     if (!message || busy.current) return;
     setInput('');
-    void send({ message, trace: awaiting, draft: awaiting ? undefined : activeDraft });
+    const asksWhy = /^почему(?: ты так реши(?:л|ла))?[.!?]*$/i.test(message);
+    void send({ message, trace: asksWhy ? undefined : awaiting, draft: activeDraft });
   }
 
   function openDocument(id: number) {
@@ -1417,7 +1446,7 @@ function PaymentChatSession({ visible, onClose, onOpenDocument, clientId, recipi
                 )}
               </View>
             )}
-            {activeDraft && !awaiting && <Text style={s.small}>Открытая карточка · {activeDraft.payment.recipient_name}</Text>}
+            {activeDraft && <Text style={s.small}>Открытая карточка · {activeDraft.payment.recipient_name}</Text>}
             <View style={s.composer}>
               <TextInput
                 ref={composer}

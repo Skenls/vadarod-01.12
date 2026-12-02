@@ -10,7 +10,7 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
-from backend import bank
+from backend import bank, bank_gateway
 from backend.bank import validate_payment_fields
 
 
@@ -29,12 +29,14 @@ NUMBER = r"[+\-−–]?\d+(?:(?:[ \u00a0\u202f]\d+)+)?(?:[.,]\d+)?"
 RESERVE = r"остав[ьи]\w*|резерв(?:ом|а)?"
 EXPENSE = r"запла(?:ти|чу|тить)\w*|опла(?:ти|чу|тить)\w*|переве(?:ди|ду|сти)\w*|перечисл(?:и|ю|ить)\w*"
 REPEAT = r"повтор(?:и|ить|ю|им)\w*"
-PLAN_EXPENSE = rf"ещ[её]|спишут|расход|плат[её]ж|{EXPENSE}"
+PLAN_EXPENSE = r"ещ[её]|спишут|расход|плат[её]ж"
 PLAN_RECEIPT = r"(?:ожида(?:ю|ется)\s+)?поступлени[ея]|поступит|прид[её]т"
 PLAN_EVENT = rf"({DATE})\s*(?P<kind>{PLAN_EXPENSE}|{PLAN_RECEIPT})\s*[:=]?\s*({NUMBER})"
 FUTURE = r"\b(?:завтра|послезавтра|позже|через|в понедельник|во вторник|в среду|в четверг|в пятницу|в субботу|в воскресенье|будущ\w*|следующ\w*|если|когда|при условии)\b"
 DENIED = r"\b(?:не|нельзя|отмен\w*|вместо|или|с другого сч[её]та|на другой сч[её]т)\b"
 MONEY_UNIT = r"byn|белорусск\w* рубл\w*|рубл\w*|руб"
+AMOUNT_REPLY = rf"(?:сумма\s*[:=]?\s*)?({NUMBER})(?:\s*(?:{MONEY_UNIT}))?\s*[.!]?"
+PURPOSE_FIELD = r"\bназначени[ея]\s*[:=]\s*(.+)"
 PAYMENT_CURRENCY = r"\b(?:usd|eur|rub|доллар\w*|евро|российск\w*)\b|[€$]"
 MORE_THAN_ONE = r"\b(?:затем|потом|также|ещ[её]|и оплати|и заплати|и переведи|двум|обоим)\b"
 LEGAL_FORM = r"\b(?:ооо|оуп|чуп|уп|ип|оао|зао|сзу|сп)\b"
@@ -58,6 +60,26 @@ def is_cancel_reply(message):
         r"(?:нет(?:[, ]+отмени(?:те)?)?|отмена|отмени(?:те)?)(?:\s+(?:плат[её]ж|черновик|карточку))?[.!]*",
         message.strip().casefold(),
     ))
+
+
+def is_explanation_request(message):
+    return bool(re.fullmatch(
+        r"почему(?: ты так реши(?:л|ла))?[.!?]*", message.strip().casefold(),
+    ))
+
+
+def is_context_reply(message, pending_intent):
+    query = message.strip().casefold()
+    return bool(
+        pending_intent == "check_recipient" and re.fullmatch(r"(?:унп\s*[:=]?\s*)?[0-9]{9}[.!]?", query)
+        or pending_intent in {"history", "saved_recipient"} and re.fullmatch(
+            rf"(?:{AMOUNT_REPLY}|{PURPOSE_FIELD}|(?:унп\s*[:=]?\s*)?[0-9]{{9}}[.!]?)", query,
+        )
+        or pending_intent in {"find_transactions", "history"} and re.fullmatch(
+            rf"(?:за\s+(?:{DATE}|{MONTH}(?:\s+\d{{4}})?|(?:этот|текущий) месяц|(?:последнюю )?неделю)"
+            rf"|с\s+{DATE}\s+(?:по|до)\s+{DATE}|(?:от|до|по)\s+{DATE}|вчера)[.!?]?", query,
+        )
+    )
 
 
 def _mask(account):
@@ -140,15 +162,29 @@ def _read_number(text, marker):
     return _money(hits[0]) if hits else None
 
 
-def _input_amount(query, intent):
+class PaymentAmountError(ValueError):
+    pass
+
+
+def _input_amount(query, intent, correction=None):
     reserve = _read_number(query, RESERVE)
     if reserve is not None and reserve < 0:
         raise ValueError("Резерв должен быть нулём или положительной суммой.")
+    if reserve is None and re.search(rf"\b(?:{RESERVE})\b", query):
+        raise ValueError("Уточните резерв цифрами.")
     if intent == "forecast":
-        if reserve is None and re.search(rf"\b(?:{RESERVE})\b", query):
-            raise ValueError("Уточните резерв цифрами.")
-        return _read_number(re.sub(PLAN_EVENT, "", _forecast_details(query)), EXPENSE), reserve
-    without_reserve = re.sub(rf"\b(?:{RESERVE})\s*[:=]?\s*{NUMBER}", "", query)
+        return _forecast_expense(query), reserve
+    command = re.sub(rf"\b(?:{RESERVE})\s*[:=]?\s*{NUMBER}", "", query)
+    try:
+        amount = _money(correction) if correction is not None else _payment_amount(command, intent)
+        if amount is not None and amount <= 0:
+            raise ValueError("Сумма платежа должна быть больше нуля. Введите положительную сумму.")
+    except ValueError as error:
+        raise PaymentAmountError(str(error)) from error
+    return amount, reserve
+
+
+def _payment_amount(without_reserve, intent):
     hits = re.findall(rf"\bна\s+({NUMBER})(?![\w/])", without_reserve)
     if len(hits) > 1:
         raise ValueError("Укажите одну сумму платежа.")
@@ -158,14 +194,13 @@ def _input_amount(query, intent):
             raise ValueError("Укажите одну сумму платежа.")
         amount = _money(hits[0])
     if amount is None and intent == "saved_recipient":
-        direct = re.search(rf"(?:^|;)\s*({NUMBER})(?!\d)", without_reserve)
+        direct = re.search(rf"(?:^|;)\s*({NUMBER})(?!\d)(?P<unit>\s*(?:{MONEY_UNIT})\b)?", without_reserve)
         if direct:
-            amount = _money(direct[1])
+            if direct["unit"] or not re.fullmatch(r"\d{9}", direct[1]):
+                amount = _money(direct[1])
     if amount is None and re.search(r"\b(?:на|но|сумма|минус)\b", without_reserve):
         raise ValueError("Уточните сумму платежа цифрами.")
-    if reserve is None and re.search(rf"\b(?:{RESERVE})\b", query):
-        raise ValueError("Уточните резерв цифрами.")
-    return amount, reserve
+    return amount
 
 
 def _unsupported_payment_parameters(command, today):
@@ -179,6 +214,16 @@ def _unsupported_payment_parameters(command, today):
         except ValueError:
             continue
     return False
+
+
+def _history_filter_command(query):
+    """Separate the source period from the repeat-payment or search command."""
+    query = re.sub(rf"\bс\s+{DATE}\s+(?:до|по)\s+{DATE}{DATE_END}", "", query)
+    query = re.sub(rf"\b(?:за|от|до|по)\s+{DATE}{DATE_END}", "", query)
+    return re.sub(
+        rf"\b(?:за\s+(?:{MONTH}(?:\s+\d{{4}})?|(?:этот|текущий) месяц|(?:последнюю )?неделю)|вчера)\b",
+        "", query,
+    )
 
 
 def _normalize(text):
@@ -357,18 +402,28 @@ def handle_chat(conn, client_id, message, *, account=None, context=None, choice=
         # A structured answer can fill the pending slot even if the classifier
         # labels a standalone identifier or period as an unknown request.
         pending_intent = context.get("intent") if context else None
-        slot_answer = (
-            pending_intent == "check_recipient" and re.fullmatch(r"(?:унп\s*[:=]?\s*)?[0-9]{9}[.!]?", query)
-            or pending_intent == "find_transactions" and re.fullmatch(
-                rf"(?:за\s+(?:{DATE}|{MONTH}(?:\s+\d{{4}})?|(?:этот|текущий) месяц|(?:последнюю )?неделю)"
-                rf"|с\s+{DATE}\s+(?:по|до)\s+{DATE}|(?:от|до|по)\s+{DATE}|вчера)[.!?]?", query,
-            )
-        )
+        slot_answer = is_context_reply(message, pending_intent)
         if context and (intent == "continue" or slot_answer) and (not prior_forecast or "allowed" in context):
             if "allowed" in context:
                 return _result("clarification", "Выберите один из предложенных вариантов.", context=context, facts=facts)
             followup = query
-            raw = f"{context['query']}; {raw}"
+            if pending_intent in {"history", "saved_recipient"}:
+                context = dict(context)
+                correction = re.fullmatch(AMOUNT_REPLY, query)
+                # Nine unqualified digits can be an УНП. Keep those in the
+                # command for counterparty matching instead of assuming money.
+                if correction and (not re.fullmatch(r"\d{9}", query)) and context.get("needs_amount"):
+                    raw = context["query"]
+                    context["amount_correction"] = correction[1]
+                else:
+                    prior = context["query"]
+                    old_purpose = re.search(PURPOSE_FIELD, prior, re.I)
+                    if old_purpose:
+                        context["purpose"] = old_purpose[1].strip()
+                        prior = prior[:old_purpose.start()].rstrip(" ,;")
+                    raw = f"{prior}; {raw}"
+            else:
+                raw = f"{context['query']}; {raw}"
             query = raw.casefold()
             intent = context["intent"]
         else:
@@ -382,10 +437,16 @@ def handle_chat(conn, client_id, message, *, account=None, context=None, choice=
         )
     context = {**context, "query": raw, "intent": intent}
     payment_intent = intent in {"history", "saved_recipient"}
+    purpose_match = re.search(PURPOSE_FIELD, raw, re.I) if payment_intent else None
+    purpose = purpose_match[1].strip() if purpose_match else context.get("purpose")
+    if purpose_match:
+        context["query"] = raw[:purpose_match.start()].rstrip(" ,;")
+        context["purpose"] = purpose
+    command = context["query"].casefold()
     if payment_intent and (
-        not re.match(rf"^(?:(?:пожалуйста|остав[ьи]\w*|резерв)\b[^;,.!?]*[;,.!?]\s*)*(?:{REPEAT}|{EXPENSE}|новый плат[её]ж|подготовь плат[её]ж)\b", query)
-        or "?" in query or re.search(FUTURE, query) or re.search(DENIED, query)
-        or re.search(MORE_THAN_ONE, query)
+        not re.match(rf"^(?:(?:пожалуйста|остав[ьи]\w*|резерв)\b[^;,.!?]*[;,.!?]\s*)*(?:{REPEAT}|{EXPENSE}|новый плат[её]ж|подготовь плат[её]ж)\b", command)
+        or "?" in command or re.search(FUTURE, command) or re.search(DENIED, command)
+        or re.search(MORE_THAN_ONE, command)
     ):
         return _result(
             "clarification", "Для карточки нужна отдельная однозначная команда на один платёж сейчас.",
@@ -393,18 +454,22 @@ def handle_chat(conn, client_id, message, *, account=None, context=None, choice=
         )
 
     try:
-        purpose_match = re.search(r"\bназначени[ея]\s*[:=]\s*(.+)", raw, re.I)
-        purpose = purpose_match[1].strip() if purpose_match else None
-        command = query[:purpose_match.start()] if purpose_match else query
-        if payment_intent and _unsupported_payment_parameters(command, today):
+        payment_command = _history_filter_command(command) if intent == "history" else command
+        if payment_intent and _unsupported_payment_parameters(payment_command, today):
             return _result(
                 "clarification", "Симуляция готовит только отдельный платёж в BYN на сегодня.",
                 facts=[*facts, {"event": "payment.unsupported_parameters"}],
             )
         if forecast_action or prior_forecast and intent == "forecast":
             amount, reserve = prior_forecast["amount_cents"] or None, prior_forecast["reserve_cents"]
+            payment_day = date.fromisoformat(prior_forecast.get("payment_day") or today.isoformat())
         else:
-            amount, reserve = _input_amount(command, intent) if payment_intent or intent == "forecast" else (None, None)
+            correction = context.get("amount_correction")
+            amount, reserve = (
+                _input_amount(payment_command, intent, correction)
+                if payment_intent or intent == "forecast" else (None, None)
+            )
+            payment_day = _forecast_payment_day(command, today) if intent == "forecast" and amount else today
         if amount is not None and amount <= 0:
             raise ValueError("Сумма платежа должна быть больше нуля. Введите положительную сумму.")
         reserve = reserve if reserve is not None else 0
@@ -413,8 +478,13 @@ def handle_chat(conn, client_id, message, *, account=None, context=None, choice=
             start, end = None, date.fromisoformat(horizon) if horizon else None
         else:
             start, end = _period(command, today)
-        if intent == "find_transactions":
-            if followup is not None and _period(followup, today) == (None, None):
+        if intent == "forecast" and payment_day != today:
+            if payment_day < today or end is not None and payment_day > end:
+                raise ForecastInputError("Укажите дату расхода в пределах горизонта прогноза.")
+            if end is None:
+                end = payment_day
+        if intent in {"find_transactions", "history"}:
+            if intent == "find_transactions" and followup is not None and _period(followup, today) == (None, None):
                 context["search_recipient_query"] = followup
             for fragment in reversed(command.split(";")):
                 period = _period(fragment, today)
@@ -424,7 +494,7 @@ def handle_chat(conn, client_id, message, *, account=None, context=None, choice=
         selected_account = context.get("selected_account") or account
         if intent == "check_recipient":
             step = "counterparties"
-            records = _bank_call(facts, step, bank.counterparties, conn, client_id)
+            records = _bank_call(facts, step, conn, client_id)
             if followup is not None:
                 context["counterparty_query"] = followup
             matches = [item for item in records if _matches(context.get("counterparty_query", command), item)]
@@ -447,27 +517,41 @@ def handle_chat(conn, client_id, message, *, account=None, context=None, choice=
                 data={"recipient": {key: recipient.get(key) for key in ("name", "unp", "account", "bic", "bank")}},
                 facts=[*facts, {"event": "counterparty.checked", "recipient_id": recipient["counterparty_id"]}],
             )
-        profile = _bank_call(facts, "profile", bank.profile, conn, client_id)
+        profile = _bank_call(facts, "profile", conn, client_id)
         accounts = profile["accounts"]
         history = []
+        history_available = True
         recipient = None
 
         if intent in {"history", "find_transactions", "forecast"}:
             step = "documents"
-            for offset in range(0, 1000000, page_size):
-                page = _bank_call(
-                    facts, "documents", bank.documents, conn, client_id,
-                    doc_type="PAYDOCBY", status_id=17041, limit=page_size, offset=offset,
-                )
-                history.extend(_decode(item, today) for item in page)
-                if len(page) < page_size:
-                    break
+            try:
+                for offset in range(0, 1000000, page_size):
+                    page = _bank_call(
+                        facts, "documents", conn, client_id,
+                        doc_type="PAYDOCBY", status_id=17041, limit=page_size, offset=offset,
+                    )
+                    history.extend(_decode(item, today) for item in page)
+                    if len(page) < page_size:
+                        break
+            except bank.BankError as error:
+                if error.status < 500 or intent != "forecast" or forecast_action:
+                    raise
+                facts.append({"event": "bank.result", "operation": step,
+                              "http_status": error.status, "code": error.code})
+                history_available = False
+                history.clear()
             history.sort(key=lambda item: (item["execution_date"] or date.min, str(item["document_id"])), reverse=True)
 
         if intent in {"history", "find_transactions"}:
+            recipient_query = context.get("search_recipient_query", command)
+            all_recipients = intent == "find_transactions" and bool(re.fullmatch(
+                r"найди(?:те)? (?:последний )?(?:исполненный )?плат[её]ж[.!]?",
+                _history_filter_command(recipient_query).strip().rstrip(" ;,."),
+            ))
             candidates = [
                 item for item in history
-                if _matches(context.get("search_recipient_query", command), item)
+                if (all_recipients or _matches(recipient_query, item))
                 and (start is None or item["execution_date"] is not None and item["execution_date"] >= start)
                 and (end is None or item["execution_date"] is not None and item["execution_date"] <= end)
             ]
@@ -478,7 +562,8 @@ def handle_chat(conn, client_id, message, *, account=None, context=None, choice=
                 )
             identities = {(item["unp"], item["account"], item["bic"]) for item in candidates}
             selected_doc = context.get("selected_document")
-            if selected_doc is None and len(identities) > 1:
+            latest_requested = all_recipients and bool(re.search(r"\bпоследний\b", recipient_query))
+            if selected_doc is None and len(identities) > 1 and not latest_requested:
                 return _choice_result("document", [
                     {"id": item["document_id"], "value": item["document_id"],
                      "label": f"{item['name']} · {item['execution_date'] or 'дата неизвестна'} · {_mask(item['account'])}"}
@@ -514,7 +599,7 @@ def handle_chat(conn, client_id, message, *, account=None, context=None, choice=
             if selected_account != source["payer_account"]:
                 return _result("account_unavailable", "Для повтора используйте счёт списания из исходного поручения.", facts=facts)
             step = "counterparties"
-            records = _bank_call(facts, step, bank.counterparties, conn, client_id, unp=source["unp"])
+            records = _bank_call(facts, step, conn, client_id, unp=source["unp"])
             matched = [item for item in records if _recipient_key(item) == _recipient_key(source)]
             if len(matched) != 1:
                 comparison = {
@@ -534,7 +619,7 @@ def handle_chat(conn, client_id, message, *, account=None, context=None, choice=
             purpose = source["purpose"]
         elif intent == "saved_recipient":
             step = "counterparties"
-            records = _bank_call(facts, step, bank.counterparties, conn, client_id)
+            records = _bank_call(facts, step, conn, client_id)
             named = [item for item in records if _matches(command, item)]
             selected_recipient = context.get("selected_recipient")
             if len(named) > 1 and selected_recipient is None:
@@ -549,6 +634,7 @@ def handle_chat(conn, client_id, message, *, account=None, context=None, choice=
                 if not value
             ]
             if missing:
+                context["needs_amount"] = amount is None
                 return _result(
                     "clarification", f"Укажите {', '.join(missing)}. Назначение введите после «назначение:».",
                     facts=[*facts, {"event": "payment.missing_fields"}], context=context,
@@ -577,7 +663,7 @@ def handle_chat(conn, client_id, message, *, account=None, context=None, choice=
                     facts=[*facts, {"event": "payment.structure_invalid", "code": error.code}],
                 )
         step = "balance"
-        balance_response = _bank_call(facts, step, bank.balance, conn, client_id, selected_account)
+        balance_response = _bank_call(facts, step, conn, client_id, selected_account)
         if balance_response["currency"]["alphaCode"] != "BYN":
             return _result("account_unavailable", "Выберите счёт в BYN.", facts=facts)
         balance = _money(balance_response["balance"])
@@ -592,9 +678,10 @@ def handle_chat(conn, client_id, message, *, account=None, context=None, choice=
             result = _forecast(
                 command, today, end, amount, reserve, balance, history,
                 (forecast_events or {}).get(selected_account), facts, selected_account, context,
-                conn, client_id, page_size, forecast_action,
+                conn, client_id, page_size, forecast_action, payment_day=payment_day,
+                history_available=history_available,
             )
-            if result["state"] != "forecast":
+            if result["state"] != "forecast" or not history_available:
                 return result
             recipients = _forecast_recipients(conn, client_id, result)
             if forecast_action and forecast_action["operation"] == "prepare":
@@ -620,6 +707,16 @@ def handle_chat(conn, client_id, message, *, account=None, context=None, choice=
         return _result(
             "bank_error", f"Сейчас недоступен источник «{_step_name(step)}». Попробуйте ещё раз позже.",
             facts=failure_facts,
+        )
+    except PaymentAmountError as error:
+        return _result(
+            "clarification", str(error),
+            facts=[*facts, {"event": "input.invalid"}], context={**context, "needs_amount": True},
+        )
+    except ForecastInputError as error:
+        return _result(
+            "clarification", str(error),
+            facts=[*facts, {"event": "input.invalid"}], context=context,
         )
     except (ValueError, StopIteration):
         return _result(
@@ -666,10 +763,12 @@ def _payment_preview(conn, client_id, draft, balance, facts):
     )
 
 
-def _bank_call(facts, operation, call, *args, **kwargs):
-    facts.append({"event": "bank.call", "operation": operation})
-    value = call(*args, **kwargs)
-    facts.append({"event": "bank.result", "operation": operation, "http_status": 200})
+def _bank_call(facts, operation, *args, **kwargs):
+    request_id = str(uuid4())
+    facts.append({"event": "bank.call", "operation": operation, "request_id": request_id})
+    gateway = bank_gateway.active_gateway()
+    value = getattr(gateway, operation)(*args, request_id=request_id, **kwargs)
+    facts.append({"event": "bank.result", "operation": operation, "http_status": 200, "request_id": request_id})
     return value
 
 
@@ -681,7 +780,53 @@ def _step_name(step):
 
 
 def _forecast_details(query):
-    return re.sub(rf"\b(?:до|по|с)\s+{DATE}", "", query)
+    return re.sub(rf"\b(?:до|по|с)\s+{DATE}{DATE_END}", "", query)
+
+
+class ForecastInputError(ValueError):
+    pass
+
+
+def _forecast_expense(query):
+    details = _forecast_details(query)
+    successors = rf"{MONEY_UNIT}|{MONTH}|к|на|сегодня|завтра|послезавтра|и|а|если|{RESERVE}|{PLAN_EXPENSE}|{PLAN_RECEIPT}"
+    units = re.findall(
+        rf"\b(?:{EXPENSE}|{RESERVE}|{PLAN_EXPENSE}|{PLAN_RECEIPT})\s*[:=]?\s*(?:ещ[её]\s+)?{NUMBER}\s*([a-zа-яё]+)\b",
+        details,
+    )
+    if re.search(PAYMENT_CURRENCY, details) or any(not re.fullmatch(successors, unit) for unit in units):
+        raise ForecastInputError("Прогноз рассчитывается в BYN. Укажите все суммы в BYN.")
+    if re.search(rf"\bне\s+(?:[а-яё]+\s+){{0,3}}(?:{EXPENSE}|{PLAN_EXPENSE}|{PLAN_RECEIPT}|{REPEAT})\b", details):
+        raise ForecastInputError("Для прогноза без этого события повторите запрос, указав только события для расчёта.")
+    unplanned = re.sub(PLAN_EVENT, "", details)
+    if dated := _dated_forecast_expense(unplanned):
+        unplanned = unplanned[:dated.start("due")] + unplanned[dated.end("due"):]
+    amount = _read_number(unplanned, EXPENSE)
+    if amount is None and (re.search(rf"\b(?:{EXPENSE})\b", unplanned)
+                           or re.search(rf"{DATE}\s*(?:{PLAN_EXPENSE}|{PLAN_RECEIPT})\b", unplanned)):
+        raise ForecastInputError("Укажите сумму расхода или поступления цифрами.")
+    return amount
+
+
+def _dated_forecast_expense(unplanned):
+    return re.search(rf"\b(?:{EXPENSE})\s*[:=]?\s*(?:ещ[её]\s+)?{NUMBER}(?:\s+(?:{MONEY_UNIT})\b)?"
+                     rf"\s+(?:(?:на|к)\s+)?(?P<due>{DATE}){DATE_END}", unplanned)
+
+
+def _forecast_payment_day(query, today):
+    unplanned = re.sub(PLAN_EVENT, "", _forecast_details(query))
+    if dated := _dated_forecast_expense(unplanned):
+        return _date(dated["due"], today)
+    if dated := re.search(rf"({DATE}){DATE_END}\s+(?:{EXPENSE})\b", unplanned):
+        return _date(dated[1], today)
+    if re.search(r"\bпослезавтра\b", unplanned):
+        return today + timedelta(days=2)
+    if re.search(r"\bзавтра\b", unplanned):
+        return today + timedelta(days=1)
+    if re.search(r"\b(?:позже|через|в понедельник|во вторник|в среду|в четверг|в пятницу|"
+                 r"в субботу|в воскресенье|будущ\w*|следующ\w*)\b", unplanned):
+        raise ForecastInputError("Укажите точную дату предполагаемого расхода.")
+    return today
 
 
 def _projection(today, balance, amount, reserve, events, *, payment_day=None):
@@ -710,7 +855,7 @@ def _pending_reservations(conn, client_id, account, page_size, facts, today):
     try:
         for offset in range(0, 1000000, page_size):
             page = _bank_call(
-                facts, "documents", bank.documents, conn, client_id,
+                facts, "documents", conn, client_id,
                 doc_type="PAYDOCBY", status_id=17020, limit=page_size, offset=offset,
             )
             for item in page:
@@ -831,7 +976,7 @@ def _edit_plan(events, previous_plan, action, today, facts):
 
 def _forecast_recipients(conn, client_id, result):
     try:
-        records = _bank_call(result["facts"], "counterparties", bank.counterparties, conn, client_id)
+        records = _bank_call(result["facts"], "counterparties", conn, client_id)
     except bank.BankError as error:
         result["facts"].append({"event": "bank.result", "operation": "counterparties",
                                 "http_status": error.status, "code": error.code})
@@ -896,7 +1041,7 @@ def _prepare_from_forecast(conn, client_id, profile, recipients, result, previou
 
 
 def _forecast(query, today, end, amount, reserve, balance, history, forecast_events, facts, account,
-              context, conn, client_id, page_size, forecast_action=None):
+              context, conn, client_id, page_size, forecast_action=None, *, payment_day, history_available):
     if end is not None and end < today:
         raise ValueError("Горизонт прогноза должен включать текущую дату или более поздние дни.")
     events = [
@@ -925,7 +1070,7 @@ def _forecast(query, today, end, amount, reserve, balance, history, forecast_eve
 
     assumed = []
     repeat = re.search(rf"\b(?:{REPEAT})\b.*?({DATE})", period)
-    if repeat:
+    if repeat and history_available:
         requested = _date(repeat[1], today)
         matches = [
             item for item in history if _matches(period, item) and (item["amount_cents"] or 0) > 0
@@ -953,14 +1098,36 @@ def _forecast(query, today, end, amount, reserve, balance, history, forecast_eve
         if date.fromisoformat(event["date"]) <= (end or today)
         and not event.get("included_in_available") and event.get("status") != "executed"
         and str(event.get("document_id")) not in executed_ids
+        and (history_available or event.get("source") == "user" and not event.get("document_id"))
     ]
     expenses = [event for event in active if event["kind"] == "expense"]
     receipts = [event for event in active if event["kind"] == "receipt"]
     recurring_choice = context.get("selected_recurring")
     candidates = _monthly_estimates(history, account, today, end) if recurring_choice != "skip" else []
-    reservations = _pending_reservations(conn, client_id, account, page_size, facts, today) if expenses or candidates else {}
+    reservations = None
+    if history_available:
+        reservations = _pending_reservations(conn, client_id, account, page_size, facts, today) if expenses or candidates else {}
     if reservations:
         expenses = [event for event in expenses if str(event.get("document_id")) not in reservations]
+    if assumed and any(
+        (event["date"], event["amount_cents"]) == (assumed[0]["date"], assumed[0]["amount_cents"])
+        for event in expenses
+    ):
+        repeat_role = context.get("selected_repeat_role")
+        if repeat_role is None:
+            return _choice_result(
+                "repeat_role",
+                [
+                    {"id": "same", "value": "same", "label": "Уже в календаре"},
+                    {"id": "additional", "value": "additional", "label": "Отдельный расход"},
+                ],
+                {**context, "selected_account": account},
+                "Предполагаемый повтор совпадает по дате и сумме с планом. Это то же обязательство или отдельный расход?",
+                [*facts, {"event": "forecast.repeat_role_needed", "amount_cents": assumed[0]["amount_cents"],
+                          "date": assumed[0]["date"], "document_id": assumed[0]["document_id"]}],
+            )
+        if repeat_role == "same":
+            assumed.clear()
     hold_link_unknown = bool(expenses) and (
         reservations is None
         or any(event.get("hold_link_unknown") or reservations and not event.get("document_id") for event in expenses)
@@ -976,52 +1143,53 @@ def _forecast(query, today, end, amount, reserve, balance, history, forecast_eve
                 {"id": "scheduled", "value": "scheduled", "label": "Уже в календаре"},
             ],
             {**context, "selected_account": account},
-            "Сумма совпадает с плановым расходом. Это новый платёж сегодня или уже учтённое обязательство?",
+            "Сумма совпадает с плановым расходом. Это новый платёж или уже учтённое обязательство?",
             [*facts, {"event": "forecast.amount_role_needed", "amount_cents": amount}],
         )
     if role == "scheduled":
         amount = None
     represented = [event for event in upcoming if event["kind"] == "expense"] + assumed
     if amount:
-        represented.append({"date": today.isoformat(), "amount_cents": amount})
+        represented.append({"date": payment_day.isoformat(), "amount_cents": amount})
     estimates = _recurring_estimates(candidates, represented, reservations) if reservations is not None else []
     recurring_included = (
         estimates if recurring_choice == "include" and estimates == context.get("recurring_estimates") else []
     )
-    after = balance - (amount or 0)
-    base = _projection(today, balance, amount, reserve, expenses)
-    baseline_minimum = base["minimum_balance_cents"] + (amount or 0)
+    base = _projection(today, balance, amount, reserve, expenses, payment_day=payment_day)
+    after = next((row["balance_cents"] for row in base["trajectory"] if row["kind"] == "new_payment"), balance)
+    baseline_minimum = _projection(today, balance, None, reserve, expenses)["minimum_balance_cents"]
     calendar_status = "unavailable"
     if expenses or receipts:
         calendar_status = "available"
     elif forecast_events is not None or events:
         calendar_status = "empty"
     max_payment = None
-    if balance <= reserve or (not hold_link_unknown and (expenses or end in {None, today})):
+    if history_available and (balance <= reserve or not hold_link_unknown and (expenses or end in {None, today})):
         max_payment = max(0, baseline_minimum - reserve)
     conditional_events = assumed + receipts + recurring_included
-    conditional = _projection(today, balance, amount, reserve, expenses + conditional_events) if conditional_events else None
+    conditional = (
+        _projection(today, balance, amount, reserve, expenses + conditional_events, payment_day=payment_day)
+        if conditional_events else None
+    )
 
-    # Keep the older explicit-repeat calculation fields while exposing the independent base trajectory.
-    reported = _projection(today, balance, amount, reserve, expenses + assumed) if assumed else base
     result = {
         "balance_cents": balance, "amount_cents": amount or 0, "reserve_cents": reserve,
-        "after_cents": after, "known_expenses_cents": sum(event["amount_cents"] for event in expenses + assumed),
-        "horizon": end.isoformat() if end else None, "events": expenses + assumed, "currency": "BYN",
+        "after_cents": after, "known_expenses_cents": sum(event["amount_cents"] for event in expenses),
+        "horizon": end.isoformat() if end else None, "events": expenses, "currency": "BYN",
+        "payment_day": payment_day.isoformat() if amount else None,
         **base,
         "base_horizon_balance_cents": base["horizon_balance_cents"],
-        "horizon_balance_cents": reported["horizon_balance_cents"],
-        "zero_shortfall_cents": reported["zero_shortfall_cents"],
-        "reserve_shortfall_cents": reported["reserve_shortfall_cents"],
         "calendar_status": calendar_status,
         "max_payment_cents": max_payment, "baseline_minimum_cents": baseline_minimum,
         "baseline_zero_shortfall_cents": max(0, -baseline_minimum),
         "baseline_reserve_shortfall_cents": max(0, reserve - baseline_minimum),
         "hold_link_unknown": hold_link_unknown,
+        "history_unavailable": not history_available,
         "conditional": conditional,
     }
     message = (
-        f"После предполагаемого расхода останется {_format_money(after)} BYN."
+        f"После предполагаемого расхода {payment_day:%d.%m.%Y} по учтённым событиям останется {_format_money(after)} BYN."
+        if amount and payment_day != today else f"После предполагаемого расхода останется {_format_money(after)} BYN."
         if amount else f"Сейчас доступно {_format_money(balance)} BYN."
     )
     if end and expenses:
@@ -1049,6 +1217,8 @@ def _forecast(query, today, end, amount, reserve, balance, history, forecast_eve
         message += f" Если учесть {' и '.join(conditions)}, остаток составит {_format_money(conditional['horizon_balance_cents'])} BYN."
     if hold_link_unknown:
         message += " Связь между планом и банковскими резервированиями неизвестна. Некоторые суммы могли уже уменьшить доступный остаток."
+    if not history_available:
+        message += " История документов временно недоступна. Расчёт использует доступный остаток и заданный вами план. Повторите проверку позже, чтобы учесть историю и определить предел платежа."
     if estimates:
         result.update(recurring_estimates=estimates, recurring_status="included" if recurring_included else "proposed")
     if recurring_choice == "include" and not recurring_included:
@@ -1062,6 +1232,7 @@ def _forecast(query, today, end, amount, reserve, balance, history, forecast_eve
     result["today"] = today.isoformat()
     context = {**context, "selected_account": account, "forecast_snapshot": {
         "amount_cents": amount or 0, "reserve_cents": reserve, "horizon": result["horizon"],
+        "payment_day": result["payment_day"],
         "balance_cents": balance, "max_payment_cents": max_payment, "plan": plan_events, "today": result["today"],
     }}
     if operation == "compare":

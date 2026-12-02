@@ -2,6 +2,7 @@ import json
 import sqlite3
 import unittest
 from datetime import date
+from unittest.mock import patch
 
 from backend import bank, chat
 from backend.archive import import_archive
@@ -136,5 +137,87 @@ class ForecastTests(unittest.TestCase):
         self.assertEqual(data["trajectory"][-1]["balance_cents"], 1_983_000)
         self.assertEqual(data["conditional"]["horizon_balance_cents"], 1_898_950)
         self.assertEqual(data["conditional"]["trajectory"][-1]["document_id"], 20095193)
-        self.assertEqual(data["horizon_balance_cents"], 1_898_950)
+        self.assertEqual(data["horizon_balance_cents"], 1_983_000)
+        self.assertEqual(data["known_expenses_cents"], 0)
         self.assertEqual(self.db.execute("SELECT COUNT(*) FROM documents").fetchone()[0], 30)
+
+    def test_forecast_clarifies_currency_negation_and_missing_amount(self):
+        examples = (
+            ("Прогноз до 8 декабря, если заплачу 850 USD", "BYN"),
+            ("Прогноз до 8 декабря, если заплачу 850 юаней", "BYN"),
+            ("Прогноз до 8 декабря. 4 декабря расход 850 EUR", "BYN"),
+            ("Прогноз до 8 декабря, если не заплачу 850", "без"),
+            ("Прогноз до 8 декабря, если не нужно заплатить 850 BYN", "без"),
+            ("Прогноз до 8 декабря, если заплачу тысячу", "цифрами"),
+        )
+        for prompt, expected in examples:
+            with self.subTest(prompt=prompt):
+                result = self.message(prompt)
+                self.assertEqual(result["state"], "clarification", result)
+                self.assertIn(expected, result["message"])
+
+    def test_tomorrows_expense_is_projected_on_tomorrow(self):
+        result = self.message("Прогноз до 8 декабря, если завтра заплачу 850.")
+        data = result["data"]
+        self.assertEqual(data["payment_day"], "2026-12-02")
+        self.assertEqual(data["trajectory"][1]["date"], "2026-12-02")
+        self.assertEqual(data["trajectory"][1]["balance_cents"], 1_898_000)
+        self.assertIn("02.12.2026", result["message"])
+
+    def test_explicit_expense_date_is_not_part_of_the_amount(self):
+        data = self.message(
+            "Прогноз до 8 декабря, если заплачу 850 6 декабря. 4 декабря расход 100."
+        )["data"]
+        self.assertEqual(data["amount_cents"], 85_000)
+        self.assertEqual(data["payment_day"], "2026-12-06")
+        self.assertEqual(data["after_cents"], 1_888_000)
+
+    def test_explicit_condition_with_date_never_creates_a_plan_event(self):
+        examples = (
+            "Прогноз до 14 декабря, если заплачу 850 BYN к 12 декабря",
+            "Прогноз до 14 декабря, если 12 декабря заплачу 850 BYN",
+            "Прогноз до 14 декабря, если к 12 декабря заплачу 850 BYN",
+        )
+        for prompt in examples:
+            with self.subTest(prompt=prompt):
+                result = self.message(prompt)
+                self.assertEqual(result["state"], "forecast", result)
+                self.assertEqual(result["data"]["payment_day"], "2026-12-12")
+                self.assertEqual(result["data"]["amount_cents"], 85_000)
+                self.assertEqual(result["data"]["plan_events"], [])
+                self.assertIsNone(result["forecast_events"])
+
+    def test_conditional_shortfall_does_not_change_base_metrics(self):
+        result = self.message(
+            f"Прогноз до 8 декабря. 4 декабря расход 19 500. Если повторю платёж {self.unp} 4 декабря."
+        )
+        data = result["data"]
+        self.assertEqual(data["horizon_balance_cents"], 33_000)
+        self.assertEqual(data["zero_shortfall_cents"], 0)
+        self.assertEqual(data["known_expenses_cents"], 1_950_000)
+        self.assertEqual(data["conditional"]["horizon_balance_cents"], -51_050)
+        self.assertEqual(data["conditional"]["zero_shortfall_cents"], 51_050)
+
+    def test_assumed_repeat_matching_a_plan_event_requires_a_choice(self):
+        result = self.message(
+            f"Прогноз до 8 декабря. 4 декабря расход 840,50. Если повторю платёж {self.unp} 4 декабря."
+        )
+        self.assertEqual(result["state"], "clarification", result)
+        same = self.message("", context=result["context"], choice="same")
+        self.assertEqual(same["data"]["horizon_balance_cents"], 1_898_950)
+        self.assertIsNone(same["data"]["conditional"])
+        separate = self.message("", context=result["context"], choice="additional")
+        self.assertEqual(separate["data"]["conditional"]["horizon_balance_cents"], 1_814_900)
+
+    def test_history_failure_still_projects_balance_and_explicit_plan(self):
+        with patch.object(bank, "documents", side_effect=bank.BankError(500, "BANK_DOWN", "Ошибка")):
+            result = self.message(PROMPT + " 4 декабря расход 100.")
+        data = result["data"]
+        self.assertEqual(result["state"], "forecast", result)
+        self.assertTrue(data["history_unavailable"])
+        self.assertEqual(data["after_cents"], 1_898_000)
+        self.assertEqual(data["horizon_balance_cents"], 1_888_000)
+        self.assertIsNone(data["max_payment_cents"])
+        self.assertIn("истори", result["message"].casefold())
+        failure = next(fact for fact in result["facts"] if fact.get("http_status") == 500)
+        self.assertEqual(failure["operation"], "documents")

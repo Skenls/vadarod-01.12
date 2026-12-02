@@ -14,14 +14,14 @@ from time import time
 from typing import Annotated, Literal
 from uuid import UUID, uuid4
 
-from fastapi import FastAPI, Header, HTTPException, Query, Request, Response
+from fastapi import FastAPI, HTTPException, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from . import bank, chat, payments
+from . import bank, bank_gateway, chat, payments
 from .storage import connection, encode, initialize
 
 COOKIE = "vadarod_demo"
@@ -110,11 +110,6 @@ class ForecastActionInput(Input):
     purpose: Annotated[str, Field(min_length=1, max_length=bank.MAX_PURPOSE_LENGTH)] | None = None
 
 
-class BankPatch(Input):
-    attributes: list[dict[str, str | None]]
-    isFavorite: bool | None = None
-
-
 class VersionInput(Input):
     version: Annotated[int, Field(ge=1)]
 
@@ -145,6 +140,10 @@ def trace_row(db, session, trace_id=None):
 
 
 def explanation(db, row):
+    outcome = db.execute(
+        "SELECT result FROM demo_events WHERE trace_id=? AND event='chat.result' ORDER BY id DESC LIMIT 1",
+        (row["id"],),
+    ).fetchone()
     events = db.execute(
         "SELECT at, event, version, result FROM demo_events WHERE trace_id=? AND event<>'chat.result' ORDER BY id",
         (row["id"],),
@@ -158,6 +157,8 @@ def explanation(db, row):
             for event in events
         ],
     }
+    if outcome is not None and (summary := json.loads(outcome["result"]).get("summary")):
+        result["summary"] = summary
     draft = payment_draft_for_trace(db, row["session"], row["id"])
     if draft is not None:
         result["payment_status"] = payments.status_summary(db, draft)
@@ -231,7 +232,8 @@ def create_app(path: Path | None = None, *, settle_delay=2.0):
         while True:
             await asyncio.sleep(0.25)
             try:
-                await asyncio.to_thread(payments.settle_due, path, declined=demo_decline)
+                with bank_gateway.use_gateway(gateway):
+                    await asyncio.to_thread(payments.settle_due, path, declined=demo_decline)
             except (bank.BankError, sqlite3.Error):
                 LOG.error("Local bank settlement failed; pending operations will be retried")
 
@@ -282,14 +284,8 @@ def create_app(path: Path | None = None, *, settle_delay=2.0):
             return JSONResponse({"detail": "Доступ с вашего IP-адреса запрещён"}, status_code=403)
         return await call_next(request)
 
-    @app.exception_handler(RequestValidationError)
-    async def validation_error(request, exc):
-        return JSONResponse({"detail": "Неверный формат запроса"}, status_code=422)
-
-    @app.exception_handler(bank.BankError)
-    async def bank_error(request, exc):
-        message = exc.message if exc.status < 500 else "Локальный банк временно недоступен"
-        return JSONResponse({"code": exc.code, "detail": message}, status_code=exc.status)
+    app.add_exception_handler(RequestValidationError, bank_gateway.validation_error)
+    app.add_exception_handler(bank.BankError, bank_gateway.bank_error)
 
     def cookie_hash(request):
         token = request.cookies.get(COOKIE) or request.headers.get("x-demo-session") or ""
@@ -402,7 +398,7 @@ def create_app(path: Path | None = None, *, settle_delay=2.0):
                         "data": {}, "actions": [], "can_continue": False, "simulation": True}
             status = previous.get("payment_status")
             return {"trace_id": previous["trace_id"], "state": "explanation",
-                    "message": status["message"] if status else "Расчёт и проверка по сохранённым данным",
+                    "message": status["message"] if status else previous.get("summary", "Расчёт и проверка по сохранённым данным"),
                     "data": previous, "actions": [], "can_continue": False, "simulation": True}
         previous = trace_row(db, session, trace_id) if trace_id else None
         context = None
@@ -415,14 +411,15 @@ def create_app(path: Path | None = None, *, settle_delay=2.0):
         current_id = previous["id"] if previous else str(uuid4())
         step = previous["version"] + 1 if previous else 1
         try:
-            result = chat.handle_chat(
-                db, client, message, account=account, context=context, choice=choice,
-                intent=intent, forecast_action=forecast_action,
-                forecast_events={
-                    row["account"]: json.loads(row["events"])
-                    for row in db.execute("SELECT account, events FROM forecast_plans WHERE session=?", (session,))
-                },
-            )
+            with bank_gateway.use_gateway(gateway):
+                result = chat.handle_chat(
+                    db, client, message, account=account, context=context, choice=choice,
+                    intent=intent, forecast_action=forecast_action,
+                    forecast_events={
+                        row["account"]: json.loads(row["events"])
+                        for row in db.execute("SELECT account, events FROM forecast_plans WHERE session=?", (session,))
+                    },
+                )
         except bank.BankError as exc:
             result = {"state": "bank_error", "message": "Банк не смог ответить. Повторите запрос или уточните счёт",
                       "data": {}, "actions": [], "facts": [{"status": exc.status, "code": exc.code}]}
@@ -450,11 +447,17 @@ def create_app(path: Path | None = None, *, settle_delay=2.0):
                 "UPDATE chat_traces SET version=?, facts=?, context=? WHERE id=?",
                 (step, encode(json.loads(previous["facts"]) + facts), context_json, current_id),
             )
-        payments.audit(db, current_id, "chat.result", step)
+        payments.audit(db, current_id, "chat.result", step, summary=result["message"])
+        bank_requests = {}
         for fact in facts:
-            if fact.get("event") in {"bank.call", "bank.result", "recipient.conflict"}:
-                payments.audit(db, current_id, fact["event"], step,
-                               **{key: value for key, value in fact.items() if key != "event"})
+            event = fact.get("event")
+            if event in {"bank.call", "bank.result", "recipient.conflict"}:
+                details = {key: value for key, value in fact.items() if key != "event"}
+                if event == "bank.call":
+                    bank_requests[fact["operation"]] = fact["request_id"]
+                elif event == "bank.result" and "request_id" not in details:
+                    details["request_id"] = bank_requests.get(fact["operation"])
+                payments.audit(db, current_id, event, step, **details)
         if snapshot is not None:
             draft_id = str(uuid4())
             db.execute(
@@ -477,6 +480,20 @@ def create_app(path: Path | None = None, *, settle_delay=2.0):
     def post_chat(body: ChatInput, request: Request, response: Response):
         if not body.message.strip():
             raise HTTPException(422, "Введите сообщение")
+        if body.draft_id is not None and chat.is_cancel_reply(body.message):
+            with connection(path, write=True) as db:
+                session, client = session_for(db, request)
+                if body.client_id is not None and client != body.client_id:
+                    raise HTTPException(409, "Демо-профиль изменился. Обновите страницу")
+                row = payments.get_draft(db, session, str(body.draft_id))
+                payments.check_version(row, body.draft_version)
+                draft = payments.public_draft(db, payments.cancel_draft(db, row))
+                message = "Карточка отменена. Отправки в банк не было."
+                payments.audit(db, draft["trace_id"], "chat.result", draft["version"], summary=message)
+                return {
+                    "trace_id": draft["trace_id"], "state": "cancelled", "message": message,
+                    "data": {"draft": draft}, "actions": [], "can_continue": False, "simulation": True,
+                }
         pending_intent = None
         if body.client_id is not None or body.trace_id is not None:
             with connection(path) as db:
@@ -490,24 +507,29 @@ def create_app(path: Path | None = None, *, settle_delay=2.0):
         intent = chat.classify_message(
             model_url, body.message, pending_intent=pending_intent, model_name=model_name, model_key=model_key,
         )
-        if intent is None:
-            raise HTTPException(503, "Локальная модель не ответила. Повторите запрос позже.")
+        if intent is None and chat.is_explanation_request(body.message):
+            intent = "explain"
         with connection(path, write=True) as db:
             session, client = session_for(db, request, response if body.client_id is None else None)
             if body.client_id is not None and client != body.client_id:
                 raise HTTPException(409, "Демо-профиль изменился. Обновите страницу")
-            if body.draft_id is not None and chat.is_cancel_reply(body.message):
-                row = payments.get_draft(db, session, str(body.draft_id))
-                payments.check_version(row, body.draft_version)
-                draft = payments.public_draft(db, payments.cancel_draft(db, row))
-                payments.audit(db, draft["trace_id"], "chat.result", draft["version"])
-                return {
-                    "trace_id": draft["trace_id"], "state": "cancelled",
-                    "message": "Карточка отменена. Отправки в банк не было.",
-                    "data": {"draft": draft}, "actions": [], "can_continue": False, "simulation": True,
-                }
-            return run_chat(db, session, client, message=body.message, account=body.account,
-                            trace_id=body.trace_id, version=body.version, intent=intent)
+            if intent is None:
+                trace_id = str(uuid4())
+                message = "Локальная модель не ответила. Запрос не обработан. Повторите запрос позже."
+                now = time()
+                facts = [{"event": "intent.model_unavailable"}]
+                db.execute(
+                    "INSERT INTO chat_traces(id, session, created_at, expires_at, facts) VALUES (?, ?, ?, ?, ?)",
+                    (trace_id, session, now, now + TRACE_LIFETIME, encode(facts)),
+                )
+                payments.audit(db, trace_id, "chat.result", summary=message)
+            else:
+                continuing = intent in {"continue", "explain", "payment_status"} or chat.is_context_reply(
+                    body.message, pending_intent,
+                )
+                return run_chat(db, session, client, message=body.message, account=body.account,
+                                trace_id=body.trace_id if continuing else None, version=body.version, intent=intent)
+        raise HTTPException(503, message)
 
     @app.post("/api/chat/choices")
     def post_choice(body: ChoiceInput, request: Request):
@@ -556,14 +578,15 @@ def create_app(path: Path | None = None, *, settle_delay=2.0):
 
     @app.post("/api/drafts/{draft_id}/confirm")
     def confirm(draft_id: UUID, body: ConfirmInput, request: Request):
-        with connection(path, write=True) as db:
-            session, _ = session_for(db, request)
-            row = payments.get_draft(db, session, str(draft_id))
-            payments.check_version(row, body.version)
-            error = payments.approve(db, row, otp_secret, body.code)
-        if error is not None:
-            raise HTTPException(*error)
-        return payments.advance(path, session, str(draft_id), actor, delay=settle_delay)
+        with bank_gateway.use_gateway(gateway):
+            with connection(path, write=True) as db:
+                session, _ = session_for(db, request)
+                row = payments.get_draft(db, session, str(draft_id))
+                payments.check_version(row, body.version)
+                error = payments.approve(db, row, otp_secret, body.code)
+            if error is not None:
+                raise HTTPException(*error)
+            return payments.advance(path, session, str(draft_id), actor, delay=settle_delay)
 
     @app.post("/api/drafts/{draft_id}/cancel")
     def cancel(draft_id: UUID, body: VersionInput, request: Request):
@@ -579,93 +602,11 @@ def create_app(path: Path | None = None, *, settle_delay=2.0):
             raise HTTPException(404, "Ресурс не найден")
         return client
 
-    @app.get("/api/v1/clients/{id}")
-    def read_profile(id: int, request: Request, x_request_id: Annotated[UUID, Header()]):
-        with connection(path) as db:
-            return bank.profile(db, bank_client(db, request, id))
-
-    @app.get("/api/v1/accounts/{account_number}/balance")
-    def read_balance(account_number: str, request: Request, x_request_id: Annotated[UUID, Header()]):
-        with connection(path) as db:
-            return bank.balance(db, bank_client(db, request), account_number)
-
-    @app.get("/api/v1/clients/{id}/counterparties")
-    def read_counterparties(
-        id: int, request: Request, x_request_id: Annotated[UUID, Header()],
-        name: str | None = None, unp: str | None = None,
-    ):
-        with connection(path) as db:
-            return bank.counterparties(db, bank_client(db, request, id), name=name, unp=unp)
-
-    @app.get("/api/v1/clients/{id}/documents")
-    def read_documents(
-        id: int, request: Request, x_request_id: Annotated[UUID, Header()],
-        doc_type: Annotated[str | None, Query(alias="docType")] = None,
-        status_id: Annotated[int | None, Query(alias="statusId")] = None,
-        date_from: Annotated[Date | None, Query(alias="dateFrom")] = None,
-        date_to: Annotated[Date | None, Query(alias="dateTo")] = None,
-        is_favorite: Annotated[bool | None, Query(alias="isFavorite")] = None,
-        limit: Annotated[int, Query(ge=1, le=100)] = 20,
-        offset: Annotated[int, Query(ge=0, le=2**31 - 1)] = 0,
-    ):
-        with connection(path) as db:
-            return bank.documents(
-                db, bank_client(db, request, id), doc_type=doc_type, status_id=status_id,
-                date_from=date_from.isoformat() if date_from else None,
-                date_to=date_to.isoformat() if date_to else None,
-                is_favorite=is_favorite, limit=limit, offset=offset,
-            )
-
-    def internal_bank(request):
-        token = request.headers.get("authorization", "")
-        if not bank_token or not secrets.compare_digest(
-            token.encode(), f"Bearer {bank_token}".encode()
-        ):
-            raise HTTPException(403, "Внутренний вызов банка")
-
-    @app.post("/api/v1/clients/{id}/documents", status_code=201)
-    def create_document(
-        id: int, body: dict, request: Request, response: Response,
-        x_request_id: Annotated[UUID, Header()],
-        x_idempotency_key: Annotated[UUID, Header()],
-        x_authorization_id: Annotated[UUID, Header()],
-    ):
-        internal_bank(request)
-        if body != payments.create_body(actor):
-            raise HTTPException(422, "Проверьте метаданные симулятора")
-        with connection(path, write=True) as db:
-            result = bank.create(
-                db, id, body, str(x_idempotency_key), authorization_id=str(x_authorization_id)
-            )
-        response.headers["Location"] = f"/api/v1/clients/{id}/documents/{result['id']}"
-        return result
-
-    @app.patch("/api/v1/clients/{id}/documents/{document_id}")
-    def patch_document(
-        id: int, document_id: int, body: BankPatch, request: Request,
-        x_request_id: Annotated[UUID, Header()],
-        x_authorization_id: Annotated[UUID, Header()],
-    ):
-        internal_bank(request)
-        with connection(path, write=True) as db:
-            return bank.patch(
-                db, id, document_id, body.attributes, authorization_id=str(x_authorization_id),
-                is_favorite=body.isFavorite,
-            )
-
-    @app.post("/api/v1/clients/{id}/documents/{document_id}/sign")
-    def sign_document(
-        id: int, document_id: int, body: dict, request: Request,
-        x_request_id: Annotated[UUID, Header()],
-        x_idempotency_key: Annotated[UUID, Header()],
-        x_authorization_id: Annotated[UUID, Header()],
-    ):
-        internal_bank(request)
-        with connection(path, write=True) as db:
-            return bank.sign(
-                db, id, document_id, body, str(x_idempotency_key),
-                authorization_id=str(x_authorization_id),
-            )
+    mock_routes = bank_gateway.mock_bank_routes(
+        actor, open_db=lambda **args: connection(path, **args), session_client=bank_client, token=bank_token,
+    )
+    app.include_router(mock_routes)
+    gateway = bank_gateway.BankGateway(mock_routes, failure=os.environ.get("VADAROD_DEMO_BANK_FAILURE", ""))
 
     @app.get("/api/documents")
     def list_documents(

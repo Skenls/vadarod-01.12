@@ -1,5 +1,6 @@
 import base64
 from datetime import date, datetime
+from decimal import Decimal
 import hashlib
 import hmac
 import json
@@ -11,7 +12,7 @@ from uuid import uuid4
 
 from fastapi import HTTPException
 
-from . import bank
+from . import bank, bank_gateway
 from .storage import connection, encode
 
 PENDING = {"awaiting_confirmation", "awaiting_code"}
@@ -170,10 +171,28 @@ def matches_recipient(recipient, snapshot):
     )
 
 
+def read_bank(db, row, operation, *args, **kwargs):
+    request_id = str(uuid4())
+    details = {"request_id": request_id, "operation": operation}
+    if row["document_id"] is not None:
+        details["document_id"] = row["document_id"]
+    audit(db, row["trace_id"], "bank.call", row["version"], **details)
+    read = getattr(bank_gateway.active_gateway(), operation)
+    try:
+        result = read(db, row["client_id"], *args, request_id=request_id, **kwargs)
+    except bank.BankError as exc:
+        audit(db, row["trace_id"], "bank.result", row["version"], status=exc.status, code=exc.code, **details)
+        raise
+    audit(db, row["trace_id"], "bank.result", row["version"], status=200, **details)
+    return result
+
+
 def snapshot_current(db, row, snapshot):
     client_id = row["client_id"]
-    amount, revision = bank.account_state(db, client_id, snapshot["account"])
-    directory = bank.counterparties(db, client_id, unp=snapshot["recipient_unp"])
+    balance = read_bank(db, row, "balance", snapshot["account"])
+    amount = int(Decimal(balance["balance"]) * 100)
+    _, revision = bank.account_state(db, client_id, snapshot["account"])
+    directory = read_bank(db, row, "counterparties", unp=snapshot["recipient_unp"])
     matches = [
         item for item in directory
         if matches_recipient(item, snapshot)
@@ -219,7 +238,6 @@ def approve(db, row, secret, code):
         current = snapshot_current(db, row, snapshot)
     except bank.BankError as exc:
         if exc.status >= 500:
-            audit(db, row["trace_id"], "bank.result", row["version"], operation="recheck", status=exc.status)
             return 503, "Проверка банка недоступна. Повторите подтверждение"
         current = False
     if not current:
@@ -246,51 +264,51 @@ def approve(db, row, secret, code):
     return None
 
 
-def create_body(actor):
-    return {"docType": "PAYDOCBY", "serviceType": "MOBILE_CLIENT", "customerCreatorId": actor}
-
-
 def sign_body(row, actor):
     return {"signerId": actor, "signType": "OTP_SMS", "signature": row["assertion"]}
 
 
 def advance(path: Path, session, draft_id, actor, *, delay):
     """Commit each bank step with its progress marker so a retry resumes at that step."""
-    for expected in ("confirmed", "created", "filled"):
+    gateway = bank_gateway.active_gateway()
+    for expected, operation, label in (
+        ("confirmed", "create", "создание"),
+        ("created", "patch", "заполнение"),
+        ("filled", "sign", "подписание"),
+    ):
+        request_id = str(uuid4())
         try:
             with connection(path, write=True) as db:
                 row = get_draft(db, session, draft_id)
                 if row["stage"] != expected:
                     continue
                 client = row["client_id"]
-                snapshot = json.loads(row["snapshot"])
                 trace, version = row["trace_id"], row["version"]
+                document_id = row["document_id"]
+                audit(db, trace, "bank.call", version, operation=operation,
+                      request_id=request_id, document_id=document_id)
                 if expected == "confirmed":
-                    audit(db, trace, "bank.call", version, operation="create")
-                    result = bank.create(db, client, create_body(actor), row["create_key"], authorization_id=draft_id)
+                    http_status, result = gateway.create(
+                        db, client, actor, row["create_key"], draft_id, request_id=request_id
+                    )
                     document_id = result["id"]
                     attributes = bank.payment_attributes(
-                        snapshot, document_id,
+                        json.loads(row["snapshot"]), document_id,
                         today=date.fromisoformat(row["confirmed_date"]),
                     )
                     db.execute(
                         "UPDATE payment_drafts SET stage='created', document_id=?, attributes=? WHERE id=?",
                         (document_id, encode(attributes), draft_id),
                     )
-                    audit(db, trace, "bank.result", version, operation="create", status=201, document_id=document_id)
                 elif expected == "created":
-                    document_id = row["document_id"]
-                    audit(db, trace, "bank.call", version, operation="patch", document_id=document_id)
-                    bank.patch(db, client, document_id, json.loads(row["attributes"]), authorization_id=draft_id)
+                    http_status, _ = gateway.patch(
+                        db, client, document_id, json.loads(row["attributes"]), draft_id, request_id=request_id
+                    )
                     db.execute("UPDATE payment_drafts SET stage='filled' WHERE id=?", (draft_id,))
-                    audit(db, trace, "bank.result", version, operation="patch", status=200, document_id=document_id)
                 else:
-                    document_id = row["document_id"]
-                    audit(db, trace, "bank.call", version, operation="sign", document_id=document_id)
-                    signed = bank.sign(
-                        db, client, document_id, sign_body(row, actor), row["sign_key"],
-                        authorization_id=draft_id, expected_attributes=json.loads(row["attributes"]),
-                        reserve_cents=snapshot["reserve_cents"],
+                    http_status, signed = gateway.sign(
+                        db, client, document_id, sign_body(row, actor), row["sign_key"], draft_id,
+                        request_id=request_id,
                     )
                     status = signed["status"]["id"]
                     if status == BANK_STATUS["accepted"]:
@@ -303,20 +321,24 @@ def advance(path: Path, session, draft_id, actor, *, delay):
                         "UPDATE payment_drafts SET stage=?, execute_at=?, assertion=NULL WHERE id=?",
                         (stage, execute_at, draft_id),
                     )
-                    audit(db, trace, "bank.result", version, operation="sign", status=200, document_id=document_id)
                     audit(db, trace, event, version, document_id=document_id, bank_status=status)
+                audit(db, trace, "bank.result", version, operation=operation, status=http_status,
+                      request_id=request_id, document_id=document_id)
         except (bank.BankError, OSError, sqlite3.Error) as exc:
             with connection(path, write=True) as db:
                 row = get_draft(db, session, draft_id)
                 if row["stage"] == expected:
                     status = getattr(exc, "status", 503)
-                    operation = {"confirmed": "create", "created": "patch", "filled": "sign"}[expected]
-                    audit(db, row["trace_id"], "bank.call", row["version"], operation=operation)
-                    audit(db, row["trace_id"], "bank.result", row["version"], operation=operation, status=status)
+                    details = {"request_id": request_id, "document_id": row["document_id"], "operation": operation}
+                    audit(db, row["trace_id"], "bank.call", row["version"], **details)
+                    audit(db, row["trace_id"], "bank.result", row["version"], status=status,
+                          code=getattr(exc, "code", "BANK_UNAVAILABLE"), **details)
                     if status < 500:
                         db.execute("UPDATE payment_drafts SET stage='stale', assertion=NULL WHERE id=?", (draft_id,))
-            raise HTTPException(503 if getattr(exc, "status", 503) >= 500 else 409,
-                                "Операция остановлена. Проверьте состояние карточки") from exc
+            raise HTTPException(
+                503 if getattr(exc, "status", 503) >= 500 else 409,
+                f"Банк не завершил этап «{label}». Проверьте состояние той же карточки.",
+            ) from exc
     with connection(path) as db:
         return public_draft(db, get_draft(db, session, draft_id))
 
@@ -329,8 +351,12 @@ def settle_due(path: Path, *, declined=False):
         ).fetchall()
         for row in rows:
             try:
+                document = read_bank(db, row, "document", row["document_id"])
+            except (bank.BankError, sqlite3.Error):
+                db.execute("UPDATE payment_drafts SET execute_at=? WHERE id=?", (time() + 5, row["id"]))
+                continue
+            try:
                 db.execute("SAVEPOINT settle_payment")
-                document = bank.document(db, row["client_id"], row["document_id"])
                 if document["status"]["id"] == BANK_STATUS["accepted"]:
                     document = bank.settle(db, row["client_id"], row["document_id"], declined=declined)
                 status = document["status"]
@@ -347,6 +373,7 @@ def settle_due(path: Path, *, declined=False):
                 db.execute("ROLLBACK TO settle_payment")
                 db.execute("UPDATE payment_drafts SET execute_at=? WHERE id=?", (time() + 5, row["id"]))
                 audit(db, row["trace_id"], "bank.result", row["version"], operation="settle",
-                      status=getattr(exc, "status", 503), document_id=row["document_id"])
+                      status=getattr(exc, "status", 503), code=getattr(exc, "code", "SETTLEMENT_FAILED"),
+                      document_id=row["document_id"])
             finally:
                 db.execute("RELEASE settle_payment")
