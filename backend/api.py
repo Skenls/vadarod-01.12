@@ -23,7 +23,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from . import bank, bank_gateway, chat, chat_read, payments, speech
+from . import assistant_skill, bank, bank_gateway, chat, chat_read, payments, speech
 from .storage import connection, encode, initialize
 
 COOKIE = "vadarod_demo"
@@ -629,7 +629,10 @@ def create_app(path: Path | None = None, *, settle_delay=2.0):
                 }
         pending_intent = None
         pending_purpose = False
+        pending_context = None
+        pending_options = None
         session_history = []
+        session_plans = {}
         active_draft = None
         with connection(path) as db:
             token_hash = cookie_hash(request)
@@ -646,25 +649,89 @@ def create_app(path: Path | None = None, *, settle_delay=2.0):
                     previous = trace_row(db, existing_session["token_hash"], body.trace_id)
                     if previous["version"] == body.version and previous["expires_at"] > time() and previous["context"]:
                         pending = json.loads(previous["context"])
+                        pending_context = pending
                         pending_intent = pending["intent"]
                         pending_purpose = chat.awaits_payment_purpose(pending)
+                        pending_options = pending.get("choice_options")
                 session_history = session_chat_history(db, existing_session["token_hash"], existing_session["client_id"])
+                session_plans = {
+                    row["account"]: json.loads(row["events"])
+                    for row in db.execute(
+                        "SELECT account, events FROM forecast_plans WHERE session=?",
+                        (existing_session["token_hash"],),
+                    )
+                }
                 active_draft = active_session_draft(
                     db, existing_session["token_hash"], existing_session["client_id"], draft_id=body.draft_id,
                 )
+        violation = assistant_skill.detect_policy_violation(body.message)
+        if violation is not None:
+            with connection(path, write=True) as db:
+                session, client = session_for(
+                    db, request, response if body.client_id is None and existing_session is None else None,
+                )
+                if body.client_id is not None and client != body.client_id:
+                    raise HTTPException(409, "Демо-профиль изменился. Обновите страницу")
+                return run_chat(
+                    db, session, client, message=body.message, account=body.account,
+                    intent="off_topic", read_result=assistant_skill.policy_refusal(violation),
+                    active_draft=active_draft, allow_llm_fallback=False,
+                )
         list_limit = chat.transaction_list_limit(body.message)
-        intent = "archive" if list_limit is not None else chat.classify_message(
-            model_url, body.message, pending_intent=pending_intent,
-            **({"pending_purpose": True} if pending_purpose else {}),
-            **({"history": session_history} if session_history else {}),
-            **({"active_draft": active_draft} if active_draft else {}),
-            model_name=model_name, model_key=model_key,
+        matched_choice_id = (
+            chat.match_text_choice(body.message, pending_context)
+            if pending_context and pending_context.get("allowed")
+            else None
+        )
+        matched_text_choice = matched_choice_id is not None
+        if matched_text_choice and pending_context.get("skill_resume") == "chat_read":
+            resolution = assistant_skill.resolve_skill_choice(pending_context, matched_choice_id)
+            target_client = existing_session["client_id"] if existing_session else client_id
+            if resolution["mode"] == "chat_read":
+                skill_read = chat_read.respond(
+                    path, target_client, resolution["message"], session_history,
+                    intent="archive", account=resolution.get("account") or body.account,
+                    url=model_url, model_name=model_name, model_key=model_key,
+                    active_draft=active_draft, session_plans=session_plans,
+                )
+                if skill_read is None:
+                    raise HTTPException(503, "Локальная модель не ответила. Запрос не обработан. Повторите запрос позже.")
+                if resolution.get("document_id") is not None:
+                    doc_action = {"type": "open_document", "document_id": resolution["document_id"]}
+                    if doc_action not in skill_read["actions"]:
+                        skill_read["actions"].append(doc_action)
+                with connection(path, write=True) as db:
+                    session, client = session_for(db, request)
+                    return run_chat(
+                        db, session, client, message=body.message, account=resolution.get("account") or body.account,
+                        trace_id=body.trace_id, version=body.version, intent="archive",
+                        read_result=skill_read, active_draft=active_draft, allow_llm_fallback=False,
+                    )
+            with connection(path, write=True) as db:
+                session, client = session_for(db, request)
+                return run_chat(
+                    db, session, client, message=resolution["message"],
+                    account=resolution.get("account") or body.account,
+                    trace_id=body.trace_id, version=body.version, intent=resolution["intent"],
+                    seed_context=resolution.get("seed_context"), active_draft=active_draft,
+                    allow_llm_fallback=False,
+                )
+        intent = "archive" if list_limit is not None else (
+            "continue" if matched_text_choice else chat.classify_message(
+                model_url, body.message, pending_intent=pending_intent,
+                **({"pending_purpose": True} if pending_purpose else {}),
+                **({"pending_options": pending_options} if pending_options else {}),
+                **({"history": session_history} if session_history else {}),
+                **({"active_draft": active_draft} if active_draft else {}),
+                model_name=model_name, model_key=model_key,
+            )
         )
         if intent is None and chat.is_explanation_request(body.message):
             intent = "explain"
         continuing_trace = body.trace_id is not None and (
             intent in {"continue", "explain", "payment_status"}
-            or chat.is_context_reply(body.message, pending_intent)
+            or matched_text_choice
+            or chat.is_context_reply(body.message, pending_intent, pending_context)
         )
         if (
             intent == "unknown" and model_url and not continuing_trace
@@ -672,11 +739,15 @@ def create_app(path: Path | None = None, *, settle_delay=2.0):
         ):
             intent = "free"
         read_result = None
-        if list_limit is None and intent in {"free", "archive"} and not continuing_trace:
+        if intent == "off_topic":
+            read_result = assistant_skill.policy_refusal("off_topic", intent="off_topic")
+            continuing_trace = False
+        elif list_limit is None and intent in {"free", "archive"} and not continuing_trace:
             read_result = chat_read.respond(
                 path, existing_session["client_id"] if existing_session else client_id,
                 body.message, session_history, intent=intent, account=body.account,
-                url=model_url, model_name=model_name, model_key=model_key, active_draft=active_draft,
+                url=model_url, model_name=model_name, model_key=model_key,
+                active_draft=active_draft, session_plans=session_plans,
             )
             if read_result is None:
                 intent = None
@@ -748,7 +819,7 @@ def create_app(path: Path | None = None, *, settle_delay=2.0):
             fallback_read = chat_read.respond(
                 path, target_client, body.message, session_history, intent=fallback,
                 account=body.account, url=model_url, model_name=model_name, model_key=model_key,
-                active_draft=active_draft,
+                active_draft=active_draft, session_plans=session_plans,
             )
             if fallback_read is not None:
                 fallback_intent = fallback
@@ -801,6 +872,67 @@ def create_app(path: Path | None = None, *, settle_delay=2.0):
 
     @app.post("/api/chat/choices")
     def post_choice(body: ChoiceInput, request: Request):
+        skill_ctx = None
+        session_history = []
+        session_plans = {}
+        active_draft = None
+        client_for_skill = None
+        with connection(path) as db:
+            session, client = session_for(db, request)
+            previous = trace_row(db, session, body.trace_id)
+            if previous["version"] == body.version and previous["expires_at"] > time() and previous["context"]:
+                parsed = json.loads(previous["context"])
+                if parsed.get("skill_resume") == "chat_read":
+                    skill_ctx = parsed
+                    client_for_skill = client
+                    session_history = session_chat_history(db, session, client)
+                    session_plans = {
+                        row["account"]: json.loads(row["events"])
+                        for row in db.execute("SELECT account, events FROM forecast_plans WHERE session=?", (session,))
+                    }
+                    active_draft = active_session_draft(db, session, client)
+        if skill_ctx is not None:
+            resolution = assistant_skill.resolve_skill_choice(skill_ctx, body.choice)
+            if resolution.get("invalid"):
+                invalid_reply = chat._result(
+                    "clarification", "Этот вариант недоступен. Выберите значение из списка.",
+                    context=skill_ctx, facts=[{"event": "clarification.invalid_choice"}],
+                    **chat._choice_payload(skill_ctx),
+                )
+                with connection(path, write=True) as db:
+                    session, client = session_for(db, request)
+                    return run_chat(
+                        db, session, client, trace_id=body.trace_id, version=body.version,
+                        read_result=invalid_reply, intent="archive", allow_llm_fallback=False,
+                    )
+            if resolution["mode"] == "chat_read":
+                skill_read = chat_read.respond(
+                    path, client_for_skill, resolution["message"], session_history,
+                    intent="archive", account=resolution.get("account"),
+                    url=model_url, model_name=model_name, model_key=model_key,
+                    active_draft=active_draft, session_plans=session_plans,
+                )
+                if skill_read is None:
+                    raise HTTPException(503, "Локальная модель не ответила. Запрос не обработан. Повторите запрос позже.")
+                if resolution.get("document_id") is not None:
+                    doc_action = {"type": "open_document", "document_id": resolution["document_id"]}
+                    if doc_action not in skill_read["actions"]:
+                        skill_read["actions"].append(doc_action)
+                with connection(path, write=True) as db:
+                    session, client = session_for(db, request)
+                    return run_chat(
+                        db, session, client, message=resolution["message"], account=resolution.get("account"),
+                        trace_id=body.trace_id, version=body.version, intent="archive",
+                        read_result=skill_read, active_draft=active_draft, allow_llm_fallback=False,
+                    )
+            with connection(path, write=True) as db:
+                session, client = session_for(db, request)
+                return run_chat(
+                    db, session, client, message=resolution["message"], account=resolution.get("account"),
+                    trace_id=body.trace_id, version=body.version, intent=resolution["intent"],
+                    seed_context=resolution.get("seed_context"), active_draft=active_draft,
+                    allow_llm_fallback=False,
+                )
         with connection(path, write=True) as db:
             session, client = session_for(db, request)
             return run_chat(db, session, client, trace_id=body.trace_id,
