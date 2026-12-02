@@ -42,6 +42,34 @@ class DialogueRegressions(TestCase):
         result = self.message(f"для {self.unp}", "continue", prior)
         self.assertEqual(result["draft"]["recipient_unp"], self.unp)
 
+    def test_colloquial_transfer_asks_only_for_purpose_then_keeps_amount(self):
+        first = self.message("Давай на бета переводить 1500р", "saved_recipient")
+        self.assertEqual(first["message"], "За что платёж?")
+        result = self.message("Оплата услуг по договору № 45", "continue", first)
+        self.assertEqual(result["state"], "preview", result)
+        self.assertEqual(result["draft"]["recipient_name"], "ООО Бета")
+        self.assertEqual(result["draft"]["amount_cents"], 150_000)
+        self.assertEqual(result["draft"]["purpose"], "Оплата услуг по договору № 45")
+
+    def test_saved_recipient_and_rubles_in_combined_followup(self):
+        first = self.message("Переведи денег", "saved_recipient")
+        result = self.message("Ооо бета, 100р, назначение: приколы", "saved_recipient", first)
+        self.assertEqual(result["state"], "preview", result)
+        self.assertEqual(result["draft"]["amount_cents"], 10_000)
+        self.assertEqual(result["draft"]["purpose"], "приколы")
+
+    def test_inline_purpose_without_label(self):
+        result = self.message("Переведи 1500р Бете за услуги по договору № 45", "saved_recipient")
+        self.assertEqual(result["state"], "preview", result)
+        self.assertEqual(result["draft"]["amount_cents"], 150_000)
+        self.assertEqual(result["draft"]["purpose"], "за услуги по договору № 45")
+        for unsafe in (
+            "Давай на Бета переводить 1500р завтра",
+            "Переведи 1500р Бете за услуги, а потом 1000р",
+            "Переведи 1500р Бете за услуги и 1000р Альфе",
+        ):
+            self.assertNotIn("draft", self.message(unsafe, "saved_recipient"))
+
     def test_digits_of_unp_do_not_become_payment_amount(self):
         prior = self.message("Переведи денег", "saved_recipient")
         result = self.message(self.unp, "unknown", prior)

@@ -28,16 +28,18 @@ DATE = rf"(?:\d{{4}}-\d{{2}}-\d{{2}}|\d{{1,2}}\.\d{{1,2}}(?:\.\d{{4}})?|\d{{1,2}
 DATE_END = r"(?!\d|\.\d)"
 NUMBER = r"[+\-−–]?\d+(?:(?:[ \u00a0\u202f]\d+)+)?(?:[.,]\d+)?"
 RESERVE = r"остав[ьи]\w*|резерв(?:ом|а)?"
-EXPENSE = r"запла(?:ти|чу|тить)\w*|опла(?:ти|чу|тить)\w*|переве(?:ди|ду|сти)\w*|перечисл(?:и|ю|ить)\w*"
+EXPENSE = r"запла(?:ти|чу|тить)\w*|опла(?:ти|чу|тить)\w*|переве(?:ди|ду|сти)\w*|переводить|перечисл(?:и|ю|ить)\w*"
 REPEAT = r"повтор(?:и|ить|ю|им)\w*"
 PLAN_EXPENSE = r"ещ[её]|спишут|расход|плат[её]ж"
 PLAN_RECEIPT = r"(?:ожида(?:ю|ется)\s+)?поступлени[ея]|поступит|прид[её]т"
 PLAN_EVENT = rf"({DATE})\s*(?P<kind>{PLAN_EXPENSE}|{PLAN_RECEIPT})\s*[:=]?\s*({NUMBER})"
 FUTURE = r"\b(?:завтра|послезавтра|позже|через|в понедельник|во вторник|в среду|в четверг|в пятницу|в субботу|в воскресенье|будущ\w*|следующ\w*|если|когда|при условии)\b"
 DENIED = r"\b(?:не|нельзя|отмен\w*|вместо|или|с другого сч[её]та|на другой сч[её]т)\b"
-MONEY_UNIT = r"byn|белорусск\w* рубл\w*|рубл\w*|руб"
+MONEY_UNIT = r"byn|белорусск\w* рубл\w*|рубл\w*|руб|р"
+EXPLICIT_MONEY = rf"(?<!\w)(?<!\d[.,])({NUMBER})\s*(?:{MONEY_UNIT})\b"
 AMOUNT_REPLY = rf"(?:сумма\s*[:=]?\s*)?({NUMBER})(?:\s*(?:{MONEY_UNIT}))?\s*[.!]?"
 PURPOSE_FIELD = r"\bназначени[ея]\s*[:=]\s*(.+)"
+INLINE_PURPOSE = r"\b(?:за\s+\S|по\s+(?:договору|сч[её]ту)\b|в\s+сч[её]т\s+\S).*"
 PAYMENT_CURRENCY = r"\b(?:usd|eur|rub|доллар\w*|евро|российск\w*)\b|[€$]"
 MORE_THAN_ONE = r"\b(?:затем|потом|также|ещ[её]|и оплати|и заплати|и переведи|двум|обоим)\b"
 LEGAL_FORM = r"\b(?:ооо|оуп|чуп|уп|ип|оао|зао|сзу|сп)\b"
@@ -84,6 +86,12 @@ def is_context_reply(message, pending_intent):
             rf"|с\s+{DATE}\s+(?:по|до)\s+{DATE}|(?:от|до|по)\s+{DATE}|вчера)[.!?]?", query,
         )
     )
+
+
+def awaits_payment_purpose(context):
+    return bool(context and context.get("intent") == "saved_recipient"
+                and context.get("matched_recipient") and context.get("needs_amount") is False
+                and not context.get("purpose") and "allowed" not in context)
 
 
 def _mask(account):
@@ -189,22 +197,27 @@ def _input_amount(query, intent, correction=None):
 
 
 def _payment_amount(without_reserve, intent):
-    hits = re.findall(rf"\bна\s+({NUMBER})(?![\w/])", without_reserve)
-    if len(hits) > 1:
+    patterns = [
+        rf"\b(?:{EXPENSE})\s*[:=]?\s*(?:ещ[её]\s+)?({NUMBER})",
+        rf"\bна\s+({NUMBER})(?=\s*(?:{MONEY_UNIT})\b|[^\w/]|$)",
+    ]
+    if intent == "saved_recipient":
+        patterns.append(EXPLICIT_MONEY)
+    amounts = {
+        match.span(1): match[1]
+        for pattern in patterns for match in re.finditer(pattern, without_reserve)
+    }
+    if len(amounts) > 1:
         raise ValueError("Укажите одну сумму платежа.")
-    amount = _read_number(without_reserve, EXPENSE)
-    if hits:
-        if amount is not None:
-            raise ValueError("Укажите одну сумму платежа.")
-        amount = _money(hits[0])
-    if amount is None and intent == "saved_recipient":
-        direct = re.search(rf"(?:^|;)\s*({NUMBER})(?!\d)(?P<unit>\s*(?:{MONEY_UNIT})\b)?", without_reserve)
-        if direct:
-            if direct["unit"] or not re.fullmatch(r"\d{9}", direct[1]):
-                amount = _money(direct[1])
-    if amount is None and re.search(r"\b(?:на|но|сумма|минус)\b", without_reserve):
+    if amounts:
+        return _money(next(iter(amounts.values())))
+    if intent == "saved_recipient":
+        direct = re.search(rf"(?:^|;)\s*({NUMBER})(?![\w.,])", without_reserve)
+        if direct and not re.fullmatch(r"\d{9}", direct[1]):
+            return _money(direct[1])
+    if re.search(r"\b(?:на|но|сумма|минус)\b", without_reserve):
         raise ValueError("Уточните сумму платежа цифрами.")
-    return amount
+    return None
 
 
 def _unsupported_payment_parameters(command, today):
@@ -299,7 +312,7 @@ INTENT_DESCRIPTIONS = {
     "balance": "текущий доступный остаток на счёте, например «Остаток»",
     "find_transactions": "найти исполненный платёж конкретному названному получателю в архиве",
     "history": "подготовить повтор прошлого платежа, в том числе с новой суммой",
-    "saved_recipient": "подготовить новый платёж, даже если получатель или сумма ещё не указаны",
+    "saved_recipient": "подготовить новый перевод, включая разговорное «давай на Бета переводить 1500р», даже если поля не указаны",
     "check_recipient": "сверить реквизиты контрагента по локальному справочнику без подготовки платежа",
     "forecast": "предполагаемый остаток, хватит ли денег после расходов или до указанного срока",
     "explain": "почему предыдущий ответ или решение ассистента получились такими",
@@ -362,7 +375,7 @@ def _mask_account_numbers(text):
 
 
 def _mask_llm_text(text: str) -> str:
-    known_number = rf"{DATE}|\b{MONTH}\s+\d{{4}}\b|\b\d{{4}}(?=\s+(?:{MONEY_UNIT}|год(?:а|у|ом|е)?)\b)"
+    known_number = rf"{DATE}|\b{MONTH}\s+\d{{4}}\b|\b\d{{4}}(?=\s*(?:{MONEY_UNIT})\b|\s+год(?:а|у|ом|е)?\b)"
     pattern = rf"(?P<known>(?<!\d)(?:{known_number})(?!\d))|(?<!\d)\d{{4}}(?!\d)"
     return re.sub(pattern, lambda match: match["known"] or "<число>",
                   _mask_account_numbers(text or ""), flags=re.I)
@@ -462,7 +475,8 @@ def _format_llm_history(history, *, ctx_size=None):
     return "\n".join([*head, *marker, *tail])
 
 
-def classify_message(url, message, *, pending_intent=None, history=None, model_name="qwen3:4b", model_key=None):
+def classify_message(url, message, *, pending_intent=None, pending_purpose=False, history=None,
+                     model_name="qwen3:4b", model_key=None):
     last_was_archive = bool(history and history[-1].get("intent") == "archive")
     schema = {
         "type": "object",
@@ -480,6 +494,9 @@ def classify_message(url, message, *, pending_intent=None, history=None, model_n
                 "Без незавершённого намерения continue исключён. Самостоятельный новый запрос имеет приоритет. "
                 "Выбирай archive для вопросов о данных клиента без точечного поиска по названному получателю "
                 "и free для разговора без данных. "
+                + ("Чат спросил «За что платёж?». Короткое описание назначения обычным текстом, "
+                   "например «за аренду» или «оплата услуг по договору», — continue. "
+                   "Новый вопрос или поручение остаются самостоятельными. " if pending_purpose else "")
                 + ("Для короткого уточнения к предыдущему ответу по архиву выбирай archive." if last_was_archive else "")
             )},
             {"role": "user", "content": _mask_llm_text(message)},
@@ -711,6 +728,12 @@ def handle_chat(conn, client_id, message, *, account=None, context=None, choice=
                 if correction and (not re.fullmatch(r"\d{9}", query)) and context.get("needs_amount"):
                     raw = context["query"]
                     context["amount_correction"] = correction[1]
+                elif awaits_payment_purpose(context) and intent == "continue" and not slot_answer and (
+                    "?" not in raw and not re.search(rf"\b(?:{EXPENSE}|{REPEAT}|отмени|отмена)\b", query)
+                    and not re.match(r"^(?:не\b|нет\b|давай(?:те)?\b)", query)
+                ):
+                    context["purpose"] = raw
+                    raw = context["query"]
                 else:
                     prior = context["query"]
                     old_purpose = re.search(PURPOSE_FIELD, prior, re.I)
@@ -735,14 +758,29 @@ def handle_chat(conn, client_id, message, *, account=None, context=None, choice=
     payment_intent = intent in {"history", "saved_recipient"}
     purpose_match = re.search(PURPOSE_FIELD, raw, re.I) if payment_intent else None
     purpose = purpose_match[1].strip() if purpose_match else context.get("purpose")
+    inline_purpose = False
     if purpose_match:
         context["query"] = raw[:purpose_match.start()].rstrip(" ,;")
         context["purpose"] = purpose
+    elif intent == "saved_recipient" and not purpose:
+        inline = re.search(INLINE_PURPOSE, raw, re.I)
+        if inline and re.search(r"\d", raw[:inline.start()]):
+            inline_purpose = True
+            purpose = inline[0].strip()
+            context["query"] = raw[:inline.start()].rstrip(" ,;")
+            context["purpose"] = purpose
     command = context["query"].casefold()
+    instruction = query if inline_purpose else command
+    starts_payment = (
+        re.match(rf"^(?:(?:пожалуйста|остав[ьи]\w*|резерв)\b[^;,.!?]*[;,.!?]\s*)*(?:{REPEAT}|{EXPENSE}|новый плат[её]ж|подготовь плат[её]ж)\b", command)
+        or intent == "saved_recipient"
+        and re.match(rf"^давай(?:те)?\s+(?:(?:на|для)\s+[^;,.!?]+\s+)?(?:{EXPENSE})\b", command)
+    )
     if payment_intent and (
-        not re.match(rf"^(?:(?:пожалуйста|остав[ьи]\w*|резерв)\b[^;,.!?]*[;,.!?]\s*)*(?:{REPEAT}|{EXPENSE}|новый плат[её]ж|подготовь плат[её]ж)\b", command)
-        or "?" in command or re.search(FUTURE, command) or re.search(DENIED, command)
-        or re.search(MORE_THAN_ONE, command)
+        not starts_payment or "?" in instruction or re.search(FUTURE, instruction)
+        or re.search(DENIED, instruction) or re.search(MORE_THAN_ONE, instruction)
+        or inline_purpose and (re.search(EXPLICIT_MONEY, purpose.casefold())
+                               or re.search(rf"\b(?:{EXPENSE}|{REPEAT})\b", purpose.casefold()))
     ):
         return _result(
             "clarification", "Для карточки нужна отдельная однозначная команда на один платёж сейчас.",
@@ -930,7 +968,7 @@ def handle_chat(conn, client_id, message, *, account=None, context=None, choice=
                         "unp": recipient.get("unp"),
                     }
                 return _result(
-                    "clarification", f"Укажите {', '.join(missing)}. Назначение введите после «назначение:».",
+                    "clarification", "За что платёж?" if missing == ["назначение"] else f"Укажите {', '.join(missing)}.",
                     facts=[*facts, {"event": "payment.missing_fields"}], context=context,
                 )
 

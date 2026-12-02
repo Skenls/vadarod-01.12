@@ -582,6 +582,7 @@ def create_app(path: Path | None = None, *, settle_delay=2.0):
                     "data": {"draft": draft}, "actions": [], "can_continue": False, "simulation": True,
                 }
         pending_intent = None
+        pending_purpose = False
         session_history = []
         with connection(path) as db:
             token_hash = cookie_hash(request)
@@ -597,11 +598,14 @@ def create_app(path: Path | None = None, *, settle_delay=2.0):
                 if body.trace_id is not None:
                     previous = trace_row(db, existing_session["token_hash"], body.trace_id)
                     if previous["version"] == body.version and previous["expires_at"] > time() and previous["context"]:
-                        pending_intent = json.loads(previous["context"])["intent"]
+                        pending = json.loads(previous["context"])
+                        pending_intent = pending["intent"]
+                        pending_purpose = chat.awaits_payment_purpose(pending)
                 session_history = session_chat_history(db, existing_session["token_hash"], existing_session["client_id"])
         list_limit = chat.transaction_list_limit(body.message)
         intent = "archive" if list_limit is not None else chat.classify_message(
             model_url, body.message, pending_intent=pending_intent,
+            **({"pending_purpose": True} if pending_purpose else {}),
             **({"history": session_history} if session_history else {}),
             model_name=model_name, model_key=model_key,
         )
