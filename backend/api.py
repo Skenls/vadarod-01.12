@@ -104,10 +104,17 @@ class ChoiceInput(Input):
 class ForecastActionInput(Input):
     trace_id: UUID
     version: Annotated[int, Field(ge=1)]
-    operation: Literal["compare", "prepare", "update", "remove"]
+    operation: Literal["compare", "prepare", "update", "remove", "add", "clear_plan"]
     date: Date | None = None
+    end_date: Date | None = None
     event_id: Annotated[str, Field(min_length=1, max_length=80)] | None = None
+    series_id: Annotated[str, Field(min_length=1, max_length=80)] | None = None
     amount_cents: Annotated[int, Field(strict=True, gt=0, le=chat.MAX_MONEY_CENTS)] | None = None
+    kind: Literal["expense", "receipt"] | None = None
+    frequency: Literal["once", "daily", "weekly", "biweekly", "monthly", "every_n_days"] | None = None
+    interval_days: Annotated[int, Field(strict=True, ge=1, le=365)] | None = None
+    occurrences: Annotated[int, Field(strict=True, ge=1, le=chat.MAX_PLAN_SERIES_ITEMS)] | None = None
+    label: Annotated[str, Field(min_length=1, max_length=120)] | None = None
     recipient_id: Annotated[str, Field(min_length=1, max_length=80)] | None = None
     purpose: Annotated[str, Field(min_length=1, max_length=bank.MAX_PURPOSE_LENGTH)] | None = None
 
@@ -537,7 +544,7 @@ def create_app(path: Path | None = None, *, settle_delay=2.0):
                     result = chat.handle_chat(
                         db, client, message, account=account, context=context, choice=choice,
                         intent=intent, forecast_action=forecast_action,
-                        forecast_events=session_plans,
+                        forecast_events=session_plans, active_draft=active_draft,
                     )
         except bank.BankError as exc:
             result = {"state": "bank_error", "message": "Банк не смог ответить. Повторите запрос или уточните счёт",
@@ -944,8 +951,9 @@ def create_app(path: Path | None = None, *, settle_delay=2.0):
                 )
         with connection(path, write=True) as db:
             session, client = session_for(db, request)
+            draft = active_session_draft(db, session, client)
             return run_chat(db, session, client, trace_id=body.trace_id,
-                            version=body.version, choice=body.choice)
+                            version=body.version, choice=body.choice, active_draft=draft)
 
     @app.post("/api/chat/forecast-action")
     def post_forecast_action(body: ForecastActionInput, request: Request):

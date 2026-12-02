@@ -33,6 +33,17 @@ REPEAT = r"повтор(?:и|ить|ю|им)\w*"
 PLAN_EXPENSE = r"ещ[её]|спишут|расход|плат[её]ж"
 PLAN_RECEIPT = r"(?:ожида(?:ю|ется)\s+)?поступлени[ея]|поступит|прид[её]т"
 PLAN_EVENT = rf"({DATE})\s*(?P<kind>{PLAN_EXPENSE}|{PLAN_RECEIPT})\s*[:=]?\s*({NUMBER})"
+WEEKDAY_MAP = {
+    "понедельник": 0, "вторник": 1, "сред": 2, "четверг": 3,
+    "пятниц": 4, "суббот": 5, "воскресень": 6,
+}
+WEEKDAY_PATTERN = r"(?:понедельник\w*|вторник\w*|сред[ауы]?|четверг\w*|пятниц\w*|суббот\w*|воскресень\w*)"
+HORIZON_PHRASE = (
+    rf"(?:\bдо\s+конца\s+(?:(?:этого|текущего|следующего)\s+)?(?:месяца|года|недели|{MONTH})"
+    rf"|\b(?:на|в\s+течение)\s+(?:ближайш(?:ий|ую|ие|ее)\s+)?(?:\d+\s*(?:дн\w*|недел\w*|месяц\w*)"
+    rf"|(?:следующ\w+\s+)?(?:недел[юяи]|месяц[а]?|квартал|полгода)))"
+)
+MAX_PLAN_SERIES_ITEMS = 60
 FUTURE = r"\b(?:завтра|послезавтра|позже|через|в понедельник|во вторник|в среду|в четверг|в пятницу|в субботу|в воскресенье|будущ\w*|следующ\w*|если|когда|при условии)\b"
 DENIED = r"\b(?:не|нельзя|отмен\w*|вместо|или|с другого сч[её]та|на другой сч[её]т)\b"
 MONEY_UNIT = r"byn|белорусск\w* рубл\w*|рубл\w*|руб|р"
@@ -134,19 +145,61 @@ def _execution_day(value, today):
     return _date(value, today)
 
 
-def _period(query, today):
+def _add_months(day_value, count):
+    total_month = day_value.year * 12 + (day_value.month - 1) + count
+    year, month_zero = divmod(total_month, 12)
+    month = month_zero + 1
+    return date(year, month, min(day_value.day, calendar.monthrange(year, month)[1]))
+
+
+def _period(query, today, *, forward=False):
     interval = re.search(rf"\bс\s+(?P<start>{DATE})\s+(?:до|по)\s+(?P<end>{DATE}){DATE_END}", query)
     if interval:
         start, end = (_date(interval[name], today) for name in ("start", "end"))
         if start > end:
             raise ValueError("Дата начала периода должна быть раньше даты окончания.")
         return start, end
-    month_end = re.search(rf"\bдо конца\s+(месяца|{MONTH})", query)
+    if re.search(r"\bдо\s+конца\s+(?:этой\s+|текущей\s+)?недели\b", query):
+        return None, today + timedelta(days=(6 - today.weekday()))
+    if re.search(r"\bдо\s+конца\s+следующего\s+месяца\b", query):
+        next_month = _add_months(today.replace(day=1), 1)
+        return None, date(next_month.year, next_month.month, calendar.monthrange(next_month.year, next_month.month)[1])
+    if re.search(r"\bдо\s+конца\s+(?:этого\s+|текущего\s+)?года\b", query):
+        return None, date(today.year, 12, 31)
+    month_end = re.search(rf"\bдо\s+конца\s+(?:(?:этого|текущего)\s+)?(месяца|{MONTH})", query)
     if month_end:
         month = today.month if month_end[1] == "месяца" else next(
             number for stem, number in MONTHS.items() if month_end[1].startswith(stem)
         )
-        return None, date(today.year, month, calendar.monthrange(today.year, month)[1])
+        year = today.year + (1 if month < today.month else 0)
+        return None, date(year, month, calendar.monthrange(year, month)[1])
+    if forward:
+        span = re.search(
+            r"\b(?:на|в\s+течение)\s+(?:ближайш(?:ий|ую|ие|ее)\s+)?(\d+)\s*(дн\w*|недел\w*|месяц\w*)\b",
+            query,
+        )
+        if span:
+            qty = max(1, int(span[1]))
+            unit = span[2]
+            if unit.startswith("д"):
+                return None, today + timedelta(days=qty)
+            if unit.startswith("недел"):
+                return None, today + timedelta(days=qty * 7)
+            return None, _add_months(today, qty)
+        if re.search(r"\b(?:на|в\s+течение)\s+следующую\s+неделю\b", query):
+            days_to_next_sunday = (6 - today.weekday()) + 7
+            return None, today + timedelta(days=days_to_next_sunday)
+        if re.search(r"\b(?:на|в\s+течение)\s+(?:ближайш(?:ую|ие)\s+)?недел[юяи]\b", query):
+            return None, today + timedelta(days=7)
+        if re.search(r"\b(?:на|в\s+течение)\s+следующий\s+месяц\b", query):
+            nxt = _add_months(today.replace(day=1), 1)
+            return None, date(nxt.year, nxt.month, calendar.monthrange(nxt.year, nxt.month)[1])
+        if re.search(r"\b(?:на|в\s+течение)\s+(?:ближайш(?:ий)\s+)?месяц\b", query):
+            return None, _add_months(today, 1)
+        if re.search(r"\b(?:на|в\s+течение)\s+квартал\b", query):
+            return None, _add_months(today, 3)
+        if re.search(r"\b(?:на|в\s+течение)\s+полгода\b", query):
+            return None, _add_months(today, 6)
     end_only = re.search(rf"\b(?:до|по)\s+({DATE}){DATE_END}", query)
     if end_only:
         return None, _date(end_only[1], today)
@@ -316,7 +369,8 @@ INTENT_DESCRIPTIONS = {
     "history": "подготовить повтор прошлого платежа (по получателю, УНП, назначению или сумме, например «повтори платёж за оборудование»)",
     "saved_recipient": "подготовить новый перевод, включая разговорное «давай на Бета переводить 1500р», даже если поля не указаны",
     "check_recipient": "сверить реквизиты контрагента по локальному справочнику без подготовки платежа",
-    "forecast": "предполагаемый остаток, хватит ли денег после расходов или до указанного срока (включая «сколько останется, если переведу на Альфу 10 рублей»)",
+    "forecast": "предполагаемый остаток, бюджет, планирование расходов/поступлений, создание или изменение финансового плана, "
+                "расчёт на недели/месяцы или с учётом этого платежа (включая «просчитай бюджет до конца этого месяца» и «добавь в план»)",
     "explain": "почему предыдущий ответ или решение ассистента получились такими",
     "payment_status": "состояние текущей платёжной карточки или дошёл ли этот платёж до получателя",
     "confirmation": "отдельное подтверждение или отмена, например «да», «нет» или «отмени»",
@@ -562,6 +616,8 @@ def classify_message(url, message, *, pending_intent=None, pending_purpose=False
                 "выбери continue, даже если явно сообщено только одно поле. "
                 "Без незавершённого намерения continue исключён. Самостоятельный новый запрос имеет приоритет. "
                 "Выбирай archive для вопросов о данных клиента, аналитики, сравнений или нестандартных выборок, "
+                "forecast для планирования бюджета, регулярных списаний/поступлений, создания/очистки плана и прогнозов остатка "
+                "(включая «с учётом этого платежа каждую неделю просчитай бюджет до конца этого месяца»), "
                 "и free для разговора, общих вопросов и объяснений без запроса в базу. "
                 + (
                     "Если пользователь ссылается на элемент показанного списка (например «четвёртый платёж из списка»), "
@@ -607,7 +663,8 @@ def is_explicit_context_reference(message, intent=None):
         rf"|\b(?:мы\s+(?:обсуждали|искали|считали|делали)|который\s+мы|которую\s+мы)\b"
         rf"|\bиз\s+(?:этого\s+)?списка\b|\bв\s+(?:этом\s+)?списке\b|\bиз\s+(?:найденных|показанных)\b"
         rf"|\b{ordinal}\s+{list_item}\b"
-        rf"|\b(?:открыт\w+|текущ\w+)\s+карточк\w*\b)",
+        rf"|\b(?:открыт\w+|текущ\w+)\s+карточк\w*\b"
+        rf"|\b(?:с\s+уч[её]том|из|по|для)\s+(?:этого|текущего|открытого)\s+(?:платеж\w*|перевод\w*|черновик\w*|расход\w*)\b)",
         query,
     ))
     if explicit_early:
@@ -819,7 +876,7 @@ def list_transactions(conn, client_id, limit):
 
 
 def handle_chat(conn, client_id, message, *, account=None, context=None, choice=None, intent=None,
-                today=None, page_size=20, forecast_events=None, forecast_action=None):
+                today=None, page_size=20, forecast_events=None, forecast_action=None, active_draft=None):
     """Recognize a chat request and return presentation data and optional local draft."""
     today = today or datetime.now(MINSK_ZONE).date()
     raw = message.strip()
@@ -968,6 +1025,13 @@ def handle_chat(conn, client_id, message, *, account=None, context=None, choice=
                 "clarification", "Симуляция готовит только отдельный платёж в BYN на сегодня.",
                 facts=[*facts, {"event": "payment.unsupported_parameters"}],
             )
+        draft_ref = _resolve_forecast_draft_ref(command, active_draft, context) if intent == "forecast" else None
+        if draft_ref is not None:
+            context = {
+                **context,
+                "seeded_forecast_amount": draft_ref["amount_cents"],
+                "seeded_forecast_label": draft_ref["label"],
+            }
         if forecast_action or prior_forecast and intent == "forecast":
             amount, reserve = prior_forecast["amount_cents"] or None, prior_forecast["reserve_cents"]
             payment_day = date.fromisoformat(prior_forecast.get("payment_day") or today.isoformat())
@@ -977,6 +1041,8 @@ def handle_chat(conn, client_id, message, *, account=None, context=None, choice=
                 _input_amount(payment_command, intent, correction)
                 if payment_intent or intent == "forecast" else (None, None)
             )
+            if intent == "forecast" and amount is None and draft_ref is not None and not _has_recurrence(command):
+                amount = draft_ref["amount_cents"]
             payment_day = _forecast_payment_day(command, today) if intent == "forecast" and amount else today
         if amount is not None and amount <= 0:
             raise ValueError("Сумма платежа должна быть больше нуля. Введите положительную сумму.")
@@ -985,7 +1051,7 @@ def handle_chat(conn, client_id, message, *, account=None, context=None, choice=
             horizon = prior_forecast["horizon"]
             start, end = None, date.fromisoformat(horizon) if horizon else None
         else:
-            start, end = _period(command, today)
+            start, end = _period(command, today, forward=(intent == "forecast"))
         if intent == "forecast" and payment_day != today:
             if payment_day < today or end is not None and payment_day > end:
                 raise ForecastInputError("Укажите дату расхода в пределах горизонта прогноза.")
@@ -1185,7 +1251,7 @@ def handle_chat(conn, client_id, message, *, account=None, context=None, choice=
                 command, today, end, amount, reserve, balance, history,
                 (forecast_events or {}).get(selected_account), facts, selected_account, context,
                 conn, client_id, page_size, forecast_action, payment_day=payment_day,
-                history_available=history_available,
+                history_available=history_available, plan_start=start, draft_ref=draft_ref,
             )
             if result["state"] != "forecast" or not history_available:
                 return result
@@ -1289,16 +1355,37 @@ def _step_name(step):
 
 
 def _forecast_details(query):
-    return re.sub(rf"\b(?:до|по|с)\s+{DATE}{DATE_END}", "", query)
+    cleaned = re.sub(HORIZON_PHRASE, " ", query)
+    cleaned = re.sub(rf"\b(?:до|по|с)\s+{DATE}{DATE_END}", " ", cleaned)
+    return cleaned
 
 
 class ForecastInputError(ValueError):
     pass
 
 
+def _strip_recurrence_numbers(text):
+    cleaned = re.sub(
+        rf"\b(?:кажд(?:ый|ую|ое|ые)|раз\s+в)\s+(?:\d+\s*)?(?:дн\w*|недел\w*|месяц\w*|{WEEKDAY_PATTERN})\b",
+        " ",
+        text,
+    )
+    return cleaned
+
+
+def _strip_recurring_clauses(details):
+    parts = re.split(r"([;\n]+|,\s*)", details)
+    kept = []
+    for part in parts:
+        if part and not re.fullmatch(r"[;\n]+|,\s*", part) and _has_recurrence(part):
+            continue
+        kept.append(part)
+    return "".join(kept)
+
+
 def _forecast_expense(query):
     details = _forecast_details(query)
-    successors = rf"{MONEY_UNIT}|{MONTH}|к|на|сегодня|завтра|послезавтра|и|а|если|{RESERVE}|{PLAN_EXPENSE}|{PLAN_RECEIPT}"
+    successors = rf"{MONEY_UNIT}|{MONTH}|к|на|за|по|до|в|с|или|сегодня|завтра|послезавтра|и|а|если|{RESERVE}|{PLAN_EXPENSE}|{PLAN_RECEIPT}"
     units = re.findall(
         rf"\b(?:{EXPENSE}|{RESERVE}|{PLAN_EXPENSE}|{PLAN_RECEIPT})\s*[:=]?\s*(?:ещ[её]\s+)?{NUMBER}\s*([a-zа-яё]+)\b",
         details,
@@ -1307,7 +1394,8 @@ def _forecast_expense(query):
         raise ForecastInputError("Прогноз рассчитывается в BYN. Укажите все суммы в BYN.")
     if re.search(rf"\bне\s+(?:[а-яё]+\s+){{0,3}}(?:{EXPENSE}|{PLAN_EXPENSE}|{PLAN_RECEIPT}|{REPEAT})\b", details):
         raise ForecastInputError("Для прогноза без этого события повторите запрос, указав только события для расчёта.")
-    unplanned = re.sub(PLAN_EVENT, "", details)
+    unplanned = re.sub(PLAN_EVENT, "", _strip_recurring_clauses(details))
+    unplanned = _strip_recurrence_numbers(unplanned)
     if dated := _dated_forecast_expense(unplanned):
         unplanned = unplanned[:dated.start("due")] + unplanned[dated.end("due"):]
     amount = _read_number(unplanned, EXPENSE)
@@ -1348,8 +1436,10 @@ def _forecast_payment_day(query, today):
         return today + timedelta(days=2)
     if re.search(r"\bзавтра\b", unplanned):
         return today + timedelta(days=1)
-    if re.search(r"\b(?:позже|через|в понедельник|во вторник|в среду|в четверг|в пятницу|"
-                 r"в субботу|в воскресенье|будущ\w*|следующ\w*)\b", unplanned):
+    if not _has_recurrence(query) and re.search(
+        r"\b(?:позже|через|в понедельник|во вторник|в среду|в четверг|в пятницу|"
+        r"в субботу|в воскресенье|будущ\w*|следующ\w*)\b", unplanned,
+    ):
         raise ForecastInputError("Укажите точную дату предполагаемого расхода.")
     return today
 
@@ -1565,8 +1655,375 @@ def _prepare_from_forecast(conn, client_id, profile, recipients, result, previou
     return preview
 
 
+def _has_recurrence(text):
+    q = text.casefold()
+    every_days = re.search(r"\b(?:кажд\w+|раз\s+в)\s+(\d+)\s*дн\w*\b", q)
+    if every_days:
+        return {"frequency": "every_n_days", "interval": max(1, int(every_days[1])), "label": f"раз в {every_days[1]} дн."}
+    every_weeks = re.search(r"\b(?:кажд\w+|раз\s+в)\s+(\d+|дв[еу]\w*)\s*недел\w*\b", q)
+    if every_weeks:
+        raw_n = every_weeks[1]
+        weeks = 2 if raw_n.startswith("дв") else max(1, int(raw_n))
+        return {
+            "frequency": "biweekly" if weeks == 2 else "every_n_days",
+            "interval": 14 if weeks == 2 else weeks * 7,
+            "label": "раз в 2 недели" if weeks == 2 else f"раз в {weeks} нед.",
+        }
+    every_months = re.search(r"\b(?:кажд\w+|раз\s+в)\s+(\d+)\s*месяц\w*\b", q)
+    if every_months:
+        months = max(1, int(every_months[1]))
+        return {"frequency": "monthly", "interval": months, "label": f"раз в {months} мес."}
+    weekday_hit = re.search(rf"\b(?:кажд\w+|по)\s+({WEEKDAY_PATTERN})\b", q)
+    if weekday_hit:
+        day_word = weekday_hit[1]
+        weekday = next((num for stem, num in WEEKDAY_MAP.items() if day_word.startswith(stem)), None)
+        if weekday is not None:
+            return {"frequency": "weekly", "interval": 1, "weekday": weekday, "label": "еженедельно"}
+    if re.search(r"\b(?:каждую\s+неделю|раз\s+в\s+неделю|еженедельн\w*)\b", q):
+        return {"frequency": "weekly", "interval": 1, "label": "еженедельно"}
+    if re.search(r"\b(?:каждый\s+месяц|раз\s+в\s+месяц|ежемесячн\w*)\b", q):
+        return {"frequency": "monthly", "interval": 1, "label": "ежемесячно"}
+    if re.search(r"\b(?:каждый\s+день|ежедневн\w*)\b", q):
+        return {"frequency": "daily", "interval": 1, "label": "ежедневно"}
+    return None
+
+
+def _default_series_end(start_day, frequency):
+    if frequency == "monthly":
+        return _add_months(start_day, 3)
+    month_end = date(start_day.year, start_day.month, calendar.monthrange(start_day.year, start_day.month)[1])
+    if (month_end - start_day).days >= 7:
+        return month_end
+    return start_day + timedelta(days=28)
+
+
+def _expand_recurring_events(
+    start_day,
+    end_day,
+    *,
+    amount_cents,
+    kind="expense",
+    frequency="once",
+    interval_days=None,
+    interval_months=1,
+    weekday=None,
+    occurrences=None,
+    label=None,
+    series_id=None,
+):
+    if amount_cents <= 0:
+        raise ValueError("Укажите положительную сумму для события плана.")
+    if frequency == "once":
+        dates = [start_day]
+    else:
+        cursor = start_day
+        if frequency == "weekly" and weekday is not None:
+            offset = (weekday - cursor.weekday()) % 7
+            cursor = cursor + timedelta(days=offset)
+        effective_end = end_day or _default_series_end(cursor, frequency)
+        if effective_end < cursor:
+            raise ValueError("Дата окончания повторения должна быть не раньше даты начала.")
+        limit = min(MAX_PLAN_SERIES_ITEMS, occurrences or MAX_PLAN_SERIES_ITEMS)
+        dates = []
+        idx = 0
+        while len(dates) < limit:
+            if frequency == "monthly":
+                due = _add_months(cursor, idx * max(1, interval_months))
+            elif frequency == "biweekly":
+                due = cursor + timedelta(days=14 * idx)
+            elif frequency == "daily":
+                due = cursor + timedelta(days=idx)
+            elif frequency == "every_n_days":
+                due = cursor + timedelta(days=max(1, interval_days or 1) * idx)
+            else:
+                due = cursor + timedelta(days=7 * idx)
+            if end_day is not None and due > end_day:
+                break
+            if end_day is None and occurrences is None and due > effective_end:
+                break
+            dates.append(due)
+            idx += 1
+    sid = series_id or (str(uuid4()) if len(dates) > 1 or frequency != "once" else None)
+    rec_meta = (
+        {"frequency": frequency, "interval": interval_days or interval_months or 1, "series_id": sid}
+        if frequency != "once" else None
+    )
+    items = []
+    for due in dates:
+        entry = {
+            "id": str(uuid4()),
+            "date": due.isoformat(),
+            "amount_cents": amount_cents,
+            "source": "user",
+            "kind": kind,
+        }
+        if label:
+            entry["label"] = label
+        if rec_meta:
+            entry["recurrence"] = rec_meta
+        items.append(entry)
+    return items
+
+
+def _resolve_forecast_draft_ref(query, active_draft, context):
+    ctx = context or {}
+    q = query.casefold()
+    explicit_ref = bool(re.search(
+        r"\b(?:этого|текущего|открытого)\s+(?:платеж\w*|перевод\w*|черновик\w*|расход\w*)"
+        r"|(?:этой|текущей|открытой)\s+карточк\w*"
+        r"|\bс\s+уч[её]том\s+(?:него|не[её]|карточк\w*)\b",
+        q,
+    ))
+    if not explicit_ref:
+        return None
+    if active_draft and isinstance(active_draft.get("payment"), dict):
+        payment = active_draft["payment"]
+        amt = payment.get("amount_cents")
+        if isinstance(amt, int) and amt > 0:
+            return {
+                "amount_cents": amt,
+                "label": payment.get("recipient_name") or payment.get("purpose") or "Открытая карточка",
+                "account": payment.get("account"),
+            }
+    if isinstance(ctx.get("seeded_forecast_amount"), int) and ctx["seeded_forecast_amount"] > 0:
+        return {
+            "amount_cents": ctx["seeded_forecast_amount"],
+            "label": ctx.get("seeded_forecast_label") or "Платёж из контекста",
+            "account": ctx.get("selected_account"),
+        }
+    return None
+
+
+def _parse_plan_entries(query, today, end_day, *, plan_start=None, draft_ref=None):
+    details = _forecast_details(query)
+    parsed = []
+    consumed_spans = []
+    for match in re.finditer(PLAN_EVENT, details):
+        due = _date(match[1], today)
+        cents = _money(match[3])
+        if cents <= 0 or due < today:
+            raise ValueError("Укажите положительную сумму и дату планового события.")
+        kind = "receipt" if re.fullmatch(PLAN_RECEIPT, match["kind"]) else "expense"
+        parsed.append({"date": due.isoformat(), "amount_cents": cents, "kind": kind})
+        consumed_spans.append(match.span())
+
+    rev_pattern = rf"\b(?P<kind>{PLAN_EXPENSE}|{PLAN_RECEIPT})\s*[:=]?\s*(?P<amt>{NUMBER})(?:\s*(?P<unit>{MONEY_UNIT}))?\s+(?:на|к|от|за)?\s*(?P<day>{DATE}){DATE_END}"
+    for match in re.finditer(rev_pattern, details):
+        if any(not (match.end() <= s or match.start() >= e) for s, e in consumed_spans):
+            continue
+        prefix = details[max(0, match.start() - 32):match.start()]
+        if re.search(rf"\b(?:{REPEAT})\b", prefix):
+            continue
+        if re.fullmatch(r"\d{9}", match["amt"].strip()) and not match["unit"]:
+            continue
+        due = _date(match["day"], today)
+        cents = _money(match["amt"])
+        if cents <= 0 or due < today:
+            raise ValueError("Укажите положительную сумму и дату планового события.")
+        kind = "receipt" if re.fullmatch(PLAN_RECEIPT, match["kind"]) else "expense"
+        parsed.append({"date": due.isoformat(), "amount_cents": cents, "kind": kind})
+        consumed_spans.append(match.span())
+
+    remaining = details
+    for start_idx, end_idx in sorted(consumed_spans, reverse=True):
+        remaining = remaining[:start_idx] + " " + remaining[end_idx:]
+
+    recurring_notes = []
+    recurring_used_draft = False
+    effective_end = end_day
+    clauses = [part.strip() for part in re.split(r"[;\n]+|,\s*", remaining) if part.strip()]
+    for clause in clauses:
+        rec = _has_recurrence(clause)
+        if not rec:
+            continue
+        clause_start = plan_start or today
+        interval_val = rec["interval"]
+        if rec["frequency"] == "weekly" and rec.get("weekday") is not None:
+            offset = (rec["weekday"] - clause_start.weekday()) % 7
+            clause_start = clause_start + timedelta(days=offset)
+        clause_kind = "receipt" if re.search(rf"\b(?:{PLAN_RECEIPT})\b", clause) else "expense"
+        cleaned_clause = _strip_recurrence_numbers(clause)
+        cleaned_clause = re.sub(rf"(?<![\d.]){DATE}(?![\d.])(?!\s*(?:{MONEY_UNIT})\b)", " ", cleaned_clause)
+        cleaned_clause = re.sub(rf"\b(?:{RESERVE})\s*[:=]?\s*{NUMBER}(?:\s*(?:{MONEY_UNIT})\b)?", " ", cleaned_clause)
+        money_hits = re.findall(EXPLICIT_MONEY, cleaned_clause)
+        if not money_hits:
+            money_hits = re.findall(rf"\b(?:{EXPENSE}|{PLAN_EXPENSE}|{PLAN_RECEIPT})\s*[:=]?\s*({NUMBER})", cleaned_clause)
+        if not money_hits:
+            cleaned_bare = re.sub(r"\b(?:№|номер|договор\w*|сч[её]т\w*)\s*\d+\b", " ", cleaned_clause)
+            money_hits = [
+                h for h in re.findall(rf"(?<!\d)({NUMBER})(?!\d)", cleaned_bare)
+                if not re.fullmatch(r"\d{9}", h)
+            ]
+        series_amount = None
+        series_label = None
+        if money_hits:
+            series_amount = _money(money_hits[-1])
+        elif draft_ref is not None:
+            series_amount = draft_ref["amount_cents"]
+            series_label = draft_ref["label"]
+            recurring_used_draft = True
+        if series_amount is None:
+            continue
+        if series_amount <= 0:
+            raise ValueError("Укажите положительную сумму для повторяющегося события плана.")
+        label_match = re.search(r"\b(?:за|по)\s+([a-zа-яё0-9«»\"'\- ]{2,40})", cleaned_clause)
+        if not series_label and label_match:
+            candidate_label = label_match[1].strip(" .,:;")
+            if not re.search(rf"\b(?:{MONEY_UNIT}|недел\w*|месяц\w*|год\w*)\b", candidate_label):
+                series_label = candidate_label
+        display_label = f"{series_label} · {rec['label']}" if series_label else rec["label"].capitalize()
+        if effective_end is None:
+            effective_end = _default_series_end(clause_start, rec["frequency"])
+        series_events = _expand_recurring_events(
+            clause_start,
+            effective_end,
+            amount_cents=series_amount,
+            kind=clause_kind,
+            frequency=rec["frequency"],
+            interval_days=interval_val if rec["frequency"] in {"every_n_days", "biweekly"} else None,
+            interval_months=interval_val if rec["frequency"] == "monthly" else 1,
+            weekday=rec.get("weekday"),
+            label=display_label,
+        )
+        parsed.extend(series_events)
+        recurring_notes.append(
+            f"{display_label} ({len(series_events)}× по {_format_money(series_amount)} BYN)"
+        )
+    if effective_end is None and parsed:
+        effective_end = max(date.fromisoformat(entry["date"]) for entry in parsed)
+    return parsed, effective_end, recurring_notes, recurring_used_draft
+
+
+def _add_plan_events(events, action, today, facts):
+    due = _action_date(action)
+    if due < today:
+        raise ValueError("Укажите текущую или будущую дату начала события.")
+    amount = _action_amount(action)
+    kind = action.get("kind") or "expense"
+    if kind not in {"expense", "receipt"}:
+        raise ValueError("Укажите тип события: расход или поступление.")
+    frequency = action.get("frequency") or "once"
+    end_raw = action.get("end_date")
+    end_day = date.fromisoformat(end_raw) if isinstance(end_raw, str) and end_raw else None
+    interval_days = action.get("interval_days")
+    occurrences = action.get("occurrences")
+    raw_label = action.get("label")
+    label = raw_label.strip() if isinstance(raw_label, str) and raw_label.strip() else None
+    generated = _expand_recurring_events(
+        due,
+        end_day,
+        amount_cents=amount,
+        kind=kind,
+        frequency=frequency,
+        interval_days=interval_days,
+        occurrences=occurrences,
+        label=label,
+    )
+    added = []
+    for item in generated:
+        if not any(
+            existing.get("date") == item["date"]
+            and existing.get("amount_cents") == item["amount_cents"]
+            and existing.get("kind", "expense") == item["kind"]
+            and existing.get("label") == item.get("label")
+            for existing in events
+        ):
+            events.append(item)
+            added.append(item)
+    facts.append({
+        "event": "forecast.plan_added",
+        "added_count": len(added),
+        "frequency": frequency,
+        "kind": kind,
+        "label": label,
+    })
+    max_date = max((date.fromisoformat(item["date"]) for item in generated), default=due)
+    notice = (
+        f"Добавлено событий в план: {len(added)}. "
+        if added else "Такие события уже есть в плане. "
+    )
+    return notice, max_date
+
+
+def _clear_plan_events(events, action, today, facts):
+    series_id = action.get("series_id") if isinstance(action, dict) else None
+    before = len(events)
+    if series_id:
+        kept = [
+            ev for ev in events
+            if not (ev.get("source") == "user" and (ev.get("recurrence") or {}).get("series_id") == series_id)
+        ]
+    else:
+        kept = [
+            ev for ev in events
+            if not (ev.get("source") == "user" and date.fromisoformat(ev["date"]) >= today)
+        ]
+    removed_count = before - len(kept)
+    events[:] = kept
+    facts.append({"event": "forecast.plan_cleared", "removed_count": removed_count})
+    return f"План очищен (удалено событий: {removed_count}). " if removed_count else "В плане не было событий для удаления. "
+
+
+def _period_breakdown(today, end, balance, amount, reserve, expenses, receipts, *, payment_day=None):
+    if end is None or end <= today:
+        return []
+    total_days = (end - today).days + 1
+    if total_days < 6:
+        return []
+    buckets = []
+    use_monthly = total_days > 45
+    cursor = today
+    while cursor <= end:
+        if use_monthly:
+            month_last = date(cursor.year, cursor.month, calendar.monthrange(cursor.year, cursor.month)[1])
+            bucket_end = min(end, month_last)
+            label = f"{cursor:%m.%Y}"
+        else:
+            bucket_end = min(end, cursor + timedelta(days=6))
+            label = f"{cursor:%d.%m}–{bucket_end:%d.%m}"
+        buckets.append({"start": cursor, "end": bucket_end, "label": label})
+        cursor = bucket_end + timedelta(days=1)
+
+    pay_date = (payment_day or today).isoformat()
+    running = balance
+    rows = []
+    for bucket in buckets:
+        opening = running
+        b_start = bucket["start"].isoformat()
+        b_end = bucket["end"].isoformat()
+        exp_sum = 0
+        rec_sum = 0
+        count = 0
+        if amount and b_start <= pay_date <= b_end:
+            exp_sum += amount
+            count += 1
+        for ev in expenses:
+            if b_start <= ev["date"] <= b_end:
+                exp_sum += ev["amount_cents"]
+                count += 1
+        for ev in receipts:
+            if b_start <= ev["date"] <= b_end:
+                rec_sum += ev["amount_cents"]
+                count += 1
+        closing = opening - exp_sum
+        running = closing
+        row = {
+            "label": bucket["label"],
+            "start_date": b_start,
+            "end_date": b_end,
+            "opening_balance_cents": opening,
+            "expenses_cents": exp_sum,
+            "receipts_cents": rec_sum,
+            "closing_balance_cents": closing,
+            "events_count": count,
+        }
+        rows.append(row)
+    return rows
+
+
 def _forecast(query, today, end, amount, reserve, balance, history, forecast_events, facts, account,
-              context, conn, client_id, page_size, forecast_action=None, *, payment_day, history_available):
+              context, conn, client_id, page_size, forecast_action=None, *, payment_day, history_available,
+              plan_start=None, draft_ref=None):
     if end is not None and end < today:
         raise ValueError("Горизонт прогноза должен включать текущую дату или более поздние дни.")
     events = [
@@ -1577,21 +2034,50 @@ def _forecast(query, today, end, amount, reserve, balance, history, forecast_eve
     period = _forecast_details(query)
     operation = forecast_action["operation"] if forecast_action else None
     notice = ""
+    recurring_notes = []
     if operation in {"update", "remove"}:
         try:
             notice = _edit_plan(events, context["forecast_snapshot"]["plan"], forecast_action, today, facts)
         except ValueError as error:
             notice = f"{error} "
-    for match in re.finditer(PLAN_EVENT, period) if not context.get("forecast_snapshot") else []:
-        due = _date(match[1], today)
-        cents = _money(match[3])
-        if cents <= 0 or due < today:
-            raise ValueError("Укажите положительную сумму и дату планового события.")
-        kind = "receipt" if re.fullmatch(PLAN_RECEIPT, match["kind"]) else "expense"
-        day = due.isoformat()
-        if not any(item["date"] == day and item["amount_cents"] == cents and item.get("kind", "expense") == kind
-                   for item in events):
-            events.append({"id": str(uuid4()), "date": day, "amount_cents": cents, "source": "user", "kind": kind})
+    elif operation == "add":
+        try:
+            notice, max_added = _add_plan_events(events, forecast_action, today, facts)
+            if max_added > (end or today):
+                end = max_added
+        except ValueError as error:
+            notice = f"{error} "
+    elif operation == "clear_plan":
+        notice = _clear_plan_events(events, forecast_action, today, facts)
+
+    if not forecast_action and not context.get("forecast_snapshot"):
+        if re.search(r"\b(?:очист\w*|сброс\w*|удал\w*)\s+(?:весь\s+|все\s+(?:события\s+)?)?план\b", query.casefold()):
+            notice += _clear_plan_events(events, {}, today, facts)
+        parsed_entries, parsed_end, recurring_notes, recurring_used_draft = _parse_plan_entries(
+            query, today, end, plan_start=plan_start, draft_ref=draft_ref,
+        )
+        if parsed_end is not None and (end is None or parsed_end > end):
+            end = parsed_end
+        for entry in parsed_entries:
+            day = entry["date"]
+            cents = entry["amount_cents"]
+            kind = entry.get("kind", "expense")
+            label = entry.get("label")
+            if not any(
+                item["date"] == day and item["amount_cents"] == cents
+                and item.get("kind", "expense") == kind and item.get("label") == label
+                for item in events
+            ):
+                new_event = {"id": str(uuid4()), "date": day, "amount_cents": cents, "source": "user", "kind": kind}
+                if label:
+                    new_event["label"] = label
+                if entry.get("recurrence"):
+                    new_event["recurrence"] = entry["recurrence"]
+                events.append(new_event)
+        if recurring_notes:
+            facts.append({"event": "forecast.plan_added", "added_count": len(parsed_entries), "series": recurring_notes})
+            if recurring_used_draft and draft_ref and amount == draft_ref["amount_cents"]:
+                amount = None
 
     assumed = []
     repeat = re.search(rf"\b(?:{REPEAT})\b.*?({DATE})", period)
@@ -1697,9 +2183,16 @@ def _forecast(query, today, end, amount, reserve, balance, history, forecast_eve
         if conditional_events else None
     )
 
+    breakdown = _period_breakdown(
+        today, end, balance, amount, reserve, expenses, receipts, payment_day=payment_day,
+    )
+    planned_receipts_cents = sum(event["amount_cents"] for event in receipts)
+    known_expenses_cents = sum(event["amount_cents"] for event in expenses)
     result = {
         "balance_cents": balance, "amount_cents": amount or 0, "reserve_cents": reserve,
-        "after_cents": after, "known_expenses_cents": sum(event["amount_cents"] for event in expenses),
+        "after_cents": after, "known_expenses_cents": known_expenses_cents,
+        "planned_receipts_cents": planned_receipts_cents,
+        "net_planned_cents": planned_receipts_cents - known_expenses_cents - (amount or 0),
         "horizon": end.isoformat() if end else None, "events": expenses, "currency": "BYN",
         "payment_day": payment_day.isoformat() if amount else None,
         **base,
@@ -1712,6 +2205,10 @@ def _forecast(query, today, end, amount, reserve, balance, history, forecast_eve
         "history_unavailable": not history_available,
         "conditional": conditional,
     }
+    if breakdown:
+        result["period_breakdown"] = breakdown
+    if recurring_notes:
+        notice = f"План обновлён: {'; '.join(recurring_notes)}. {notice}"
     message = (
         f"После предполагаемого расхода {payment_day:%d.%m.%Y} по учтённым событиям останется {_format_money(after)} BYN."
         if amount and payment_day != today else f"После предполагаемого расхода останется {_format_money(after)} BYN."
@@ -1936,10 +2433,13 @@ def reason_over_context(url, message, history, *, intent_hint=None, active_draft
     context_memory_mb = _llm_context_memory_mb()
     mode_hint = (
         "modify"
-        if intent_hint == "context_modify"
+        if intent_hint in {"context_modify", "forecast"}
         or (
             intent_hint != "context_recall"
-            and bool(re.search(r"\b(?:измени|поменяй|замени|пересчитай|вернись|повтори|оплати|сделай|добавь)\b", message.casefold()))
+            and bool(re.search(
+                r"\b(?:измени|поменяй|замени|пересчитай|просчита\w*|рассчита\w*|посчита\w*|спланиру\w*|созда\w*|состав\w*|вернись|повтори|оплати|сделай|добавь|очист\w*|сброс\w*)\b",
+                message.casefold(),
+            ))
         )
         else "recall"
     )
@@ -2020,10 +2520,13 @@ def reason_over_context(url, message, history, *, intent_hint=None, active_draft
         for step in (llm_plan.get("reasoning_steps") if llm_plan else [])
         if str(step).strip()
     ][:5]
+    resolved_operation = llm_plan.get("operation") if llm_plan else None
+    if intent_hint == "forecast" and mode == "modify":
+        resolved_operation = "forecast"
     return {
         "mode": mode,
         "resolved": resolved,
-        "operation": llm_plan.get("operation") if llm_plan else None,
+        "operation": resolved_operation,
         "steps": steps,
         "llm_used": llm_used,
         "context_window_tokens": ctx_size,
@@ -2367,7 +2870,11 @@ def execute_context_turn(conn, client_id, message, reasoning_plan, *, account=No
         except bank.BankError:
             source_doc = None
 
-    wants_forecast = reasoning_plan.get("operation") == "forecast" or target_intent == "forecast"
+    wants_forecast = (
+        reasoning_plan.get("operation") == "forecast"
+        or target_intent == "forecast"
+        or (mode == "modify" and bool(_has_recurrence(message) or re.search(r"\b(?:бюджет|прогноз|остаток\s+к)\b", message.casefold())))
+    )
     if target_intent == "forecast" and snap.get("query") and reasoning_plan.get("operation") in {None, "forecast", "recall"}:
         if overrides["amount_cents"] is not None and snap.get("amount_cents") != overrides["amount_cents"]:
             old_amt = f"{_format_money(snap['amount_cents'])} BYN" if snap.get("amount_cents") is not None else "не задано"
@@ -2387,16 +2894,27 @@ def execute_context_turn(conn, client_id, message, reasoning_plan, *, account=No
         )
         effective_reserve = overrides["reserve_cents"] if overrides["reserve_cents"] is not None else (snap.get("reserve_cents") or 0)
         _, new_end = overrides["period"]
-        horizon_text = f"до {new_end:%d.%m.%Y}" if new_end is not None else "сегодня"
-        parts = [f"Хватит ли {horizon_text}"]
-        if effective_amount:
-            parts[0] += f", если сегодня заплачу {_cents_to_cmd(effective_amount)} BYN"
-        if effective_reserve:
-            parts.append(f"Оставь {_cents_to_cmd(effective_reserve)} BYN")
-        modified_command = ". ".join(parts)
+        if _has_recurrence(message) or re.search(r"\b(?:бюджет|план\w*|по\s+неделям|по\s+месяцам)\b", message.casefold()):
+            modified_command = message
+            if effective_reserve and not re.search(rf"\b(?:{RESERVE})\b", modified_command.casefold()):
+                modified_command += f". Оставь {_cents_to_cmd(effective_reserve)} BYN"
+            if effective_amount:
+                seed_context["seeded_forecast_amount"] = effective_amount
+                seed_context["seeded_forecast_label"] = (
+                    (source_doc.get("name") if source_doc else snap.get("recipient_name")) or "Платёж"
+                )
+                changes.append(f"Учтённый платёж: {_format_money(effective_amount)} BYN")
+        else:
+            horizon_text = f"до {new_end:%d.%m.%Y}" if new_end is not None else "сегодня"
+            parts = [f"Хватит ли {horizon_text}"]
+            if effective_amount:
+                parts[0] += f", если сегодня заплачу {_cents_to_cmd(effective_amount)} BYN"
+            if effective_reserve:
+                parts.append(f"Оставь {_cents_to_cmd(effective_reserve)} BYN")
+            modified_command = ". ".join(parts)
+            if effective_amount:
+                changes.append(f"Предполагаемый расход: {_format_money(effective_amount)} BYN")
         effective_intent = "forecast"
-        if effective_amount:
-            changes.append(f"Предполагаемый расход: {_format_money(effective_amount)} BYN")
     elif source_doc is not None:
         effective_amount = overrides["amount_cents"] if overrides["amount_cents"] is not None else source_doc["amount_cents"]
         effective_reserve = overrides["reserve_cents"] if overrides["reserve_cents"] is not None else 0
@@ -2493,7 +3011,8 @@ def execute_context_turn(conn, client_id, message, reasoning_plan, *, account=No
     outcome = handle_chat(
         conn, client_id, modified_command,
         account=effective_account, context=seed_context or None,
-        intent=effective_intent, today=today, page_size=page_size, forecast_events=forecast_events,
+        intent=effective_intent, today=today, page_size=page_size,
+        forecast_events=forecast_events, active_draft=active_draft,
     )
     outcome.setdefault("data", {})["reasoning_chain"] = chain_meta
     outcome["facts"] = [

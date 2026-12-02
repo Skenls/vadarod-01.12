@@ -612,3 +612,76 @@ class ContextReasoningAndSpeechTests(TestCase):
                     ).json()
                     self.assertEqual(step3["state"], "preview")
                     self.assertEqual(step3["data"]["draft"]["payment"]["purpose"], reply)
+
+    def test_http_extended_planning_with_open_draft_and_forecast_add_action(self):
+        with TestClient(create_app(self.db_path)) as client:
+            self.assertEqual(client.post("/api/session", json={"client_id": 2000000020}).status_code, 200)
+            with patch("backend.chat.classify_message", return_value="saved_recipient"):
+                first = client.post(
+                    "/api/chat",
+                    json={"message": "Переведи на ООО Бета 100 рублей по назначению тест."},
+                ).json()
+            preview = client.post(
+                "/api/chat/choices",
+                json={
+                    "trace_id": first["trace_id"],
+                    "version": first["version"],
+                    "choice": first["data"]["options"][0]["id"],
+                },
+            ).json()
+            self.assertEqual(preview["state"], "preview")
+            draft = preview["data"]["draft"]
+
+            with patch("backend.chat.classify_message", return_value="forecast"):
+                plan_q = client.post(
+                    "/api/chat",
+                    json={
+                        "message": "С учётом этого платежа каждую неделю просчитай бюджет до конца этого месяца.",
+                        "draft_id": draft["id"],
+                        "draft_version": draft["version"],
+                    },
+                ).json()
+            if plan_q["state"] == "clarification":
+                plan_res = client.post(
+                    "/api/chat/choices",
+                    json={
+                        "trace_id": plan_q["trace_id"],
+                        "version": plan_q["version"],
+                        "choice": plan_q["data"]["options"][0]["id"],
+                    },
+                ).json()
+            else:
+                plan_res = plan_q
+
+            self.assertEqual(plan_res["state"], "forecast")
+            self.assertTrue(len(plan_res["data"]["plan_events"]) >= 4)
+            self.assertGreater(plan_res["data"]["known_expenses_cents"], 0)
+            self.assertTrue(len(plan_res["data"]["period_breakdown"]) >= 4)
+
+            added = client.post(
+                "/api/chat/forecast-action",
+                json={
+                    "trace_id": plan_res["trace_id"],
+                    "version": plan_res["version"],
+                    "operation": "add",
+                    "kind": "receipt",
+                    "date": plan_res["data"]["today"],
+                    "frequency": "weekly",
+                    "occurrences": 2,
+                    "amount_cents": 25_000,
+                    "label": "Пополнение",
+                },
+            ).json()
+            self.assertEqual(added["state"], "forecast")
+            self.assertEqual(added["data"]["planned_receipts_cents"], 50_000)
+
+            cleared = client.post(
+                "/api/chat/forecast-action",
+                json={
+                    "trace_id": added["trace_id"],
+                    "version": added["version"],
+                    "operation": "clear_plan",
+                },
+            ).json()
+            self.assertEqual(cleared["state"], "forecast")
+            self.assertEqual(cleared["data"]["plan_events"], [])

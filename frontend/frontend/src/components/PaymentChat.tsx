@@ -92,6 +92,7 @@ type ProjectionRow = {
   amount_cents: number;
   balance_cents: number;
   source: string;
+  label?: string;
   document_id?: number;
 };
 type Projection = {
@@ -103,18 +104,52 @@ type Projection = {
   zero_shortfall_cents?: number;
   reserve_shortfall_cents?: number;
 };
-type PlanEvent = { id: string; date: string; amount_cents: number; kind: 'expense' | 'receipt' };
+type PlanEvent = {
+  id: string;
+  date: string;
+  amount_cents: number;
+  kind: 'expense' | 'receipt';
+  label?: string;
+  recurrence?: { frequency: string; interval: number; series_id?: string };
+};
+type PeriodBucket = {
+  label: string;
+  start_date: string;
+  end_date: string;
+  opening_balance_cents: number;
+  expenses_cents: number;
+  receipts_cents: number;
+  closing_balance_cents: number;
+  events_count: number;
+};
+type PlanFrequency = 'once' | 'daily' | 'weekly' | 'biweekly' | 'monthly' | 'every_n_days';
 type ForecastAction =
   | { operation: 'compare'; date: string; amount_cents: number }
   | { operation: 'prepare'; recipient_id: string; purpose: string; amount_cents: number }
   | { operation: 'update'; event_id: string; date: string; amount_cents: number }
-  | { operation: 'remove'; event_id: string };
+  | { operation: 'remove'; event_id: string }
+  | {
+      operation: 'add';
+      kind: 'expense' | 'receipt';
+      date: string;
+      end_date?: string;
+      amount_cents: number;
+      frequency: PlanFrequency;
+      interval_days?: number;
+      occurrences?: number;
+      label?: string;
+    }
+  | { operation: 'clear_plan'; series_id?: string };
 type Forecast = {
   today?: string;
   payment_day?: string | null;
   horizon?: string | null;
   horizon_balance_cents?: number;
   base_horizon_balance_cents?: number;
+  known_expenses_cents?: number;
+  planned_receipts_cents?: number;
+  net_planned_cents?: number;
+  period_breakdown?: PeriodBucket[];
   minimum_balance_cents?: number;
   baseline_zero_shortfall_cents?: number;
   baseline_reserve_shortfall_cents?: number;
@@ -314,7 +349,7 @@ function Trajectory({ rows, onOpen }: { rows: ProjectionRow[]; onOpen?: OpenDocu
         <View key={i} style={s.timelineRow}>
           <View style={[s.timelineDot, row.balance_cents < 0 && s.dangerDot]} />
           <View style={s.flex}>
-            <Text style={s.small}>{day(row.date)} · {forecastSource(row.kind, row.source)}</Text>
+            <Text style={s.small}>{day(row.date)} · {forecastSource(row.kind, row.source)}{row.label ? ` · ${row.label}` : ''}</Text>
             {row.kind !== 'opening' && (
               <Text style={s.small}>{row.kind === 'receipt' ? '+' : '−'}{money(Math.abs(row.amount_cents))}</Text>
             )}
@@ -371,15 +406,29 @@ function ForecastInput({ label, value, onChange, busy, error, decimal, placehold
   );
 }
 
+const planFrequencies: { id: PlanFrequency; label: string }[] = [
+  { id: 'once', label: 'Разово' },
+  { id: 'weekly', label: 'Каждую неделю' },
+  { id: 'biweekly', label: 'Раз в 2 недели' },
+  { id: 'monthly', label: 'Каждый месяц' },
+  { id: 'every_n_days', label: 'Каждые N дней' },
+];
+
 function ForecastControls({ data, busy, onAction }: {
   data: ChatData;
   busy: boolean;
   onAction: (operation: ForecastAction, label: string) => void;
 }) {
-  const [mode, setMode] = useState<'prepare' | 'compare' | 'edit'>();
+  const [mode, setMode] = useState<'prepare' | 'compare' | 'edit' | 'create'>();
   const [editing, setEditing] = useState<PlanEvent>();
   const [amount, setAmount] = useState('');
   const [date, setDate] = useState('');
+  const [endDate, setEndDate] = useState('');
+  const [kind, setKind] = useState<'expense' | 'receipt'>('expense');
+  const [frequency, setFrequency] = useState<PlanFrequency>('once');
+  const [intervalDays, setIntervalDays] = useState('7');
+  const [occurrences, setOccurrences] = useState('4');
+  const [planLabel, setPlanLabel] = useState('');
   const [recipient, setRecipient] = useState<Choice>();
   const [purpose, setPurpose] = useState('');
   const [checked, setChecked] = useState(false);
@@ -394,17 +443,36 @@ function ForecastControls({ data, busy, onAction }: {
     ? 'Укажите дату в формате ГГГГ-ММ-ДД.'
     : mode === 'compare' && data.today && data.horizon && (date <= data.today || date > data.horizon)
       ? 'Выберите дату после сегодняшней и в пределах горизонта.'
-      : mode === 'edit' && data.today && date < data.today ? 'Укажите сегодняшнюю или более позднюю дату.' : undefined;
+      : (mode === 'edit' || mode === 'create') && data.today && date < data.today ? 'Укажите сегодняшнюю или более позднюю дату.' : undefined;
+  const endDateError = mode === 'create' && frequency !== 'once' && endDate.trim()
+    ? (!isCalendarDate(endDate.trim())
+      ? 'Укажите дату окончания в формате ГГГГ-ММ-ДД.'
+      : endDate.trim() < date ? 'Дата окончания должна быть не раньше даты начала.' : undefined)
+    : undefined;
+  const parsedInterval = Number(intervalDays.trim());
+  const intervalError = mode === 'create' && frequency === 'every_n_days'
+    && (!Number.isInteger(parsedInterval) || parsedInterval < 1 || parsedInterval > 365)
+    ? 'Укажите интервал от 1 до 365 дней.' : undefined;
+  const parsedOccurrences = occurrences.trim() ? Number(occurrences.trim()) : undefined;
+  const occurrencesError = mode === 'create' && frequency !== 'once' && !endDate.trim() && occurrences.trim()
+    && (!Number.isInteger(parsedOccurrences) || (parsedOccurrences ?? 0) < 1 || (parsedOccurrences ?? 0) > 60)
+    ? 'Укажите число повторов от 1 до 60.' : undefined;
 
-  function openForm(next: 'prepare' | 'compare' | 'edit', event?: PlanEvent) {
+  function openForm(next: 'prepare' | 'compare' | 'edit' | 'create', event?: PlanEvent) {
     setMode(next);
     setEditing(event);
     setChecked(false);
     setRecipient(undefined);
     setPurpose('');
+    setKind('expense');
+    setFrequency('once');
+    setPlanLabel('');
+    setIntervalDays('7');
+    setOccurrences('4');
     const initialAmount = event?.amount_cents ?? (next === 'compare' ? data.amount_cents : undefined);
     setAmount(initialAmount ? (initialAmount / 100).toFixed(2).replace('.', ',') : '');
-    setDate(event?.date ?? (next === 'compare' ? data.horizon ?? '' : ''));
+    setDate(event?.date ?? (next === 'compare' ? data.horizon ?? '' : data.today ?? ''));
+    setEndDate(next === 'create' ? data.horizon ?? '' : '');
   }
 
   function submit() {
@@ -420,13 +488,63 @@ function ForecastControls({ data, busy, onAction }: {
     if (mode === 'edit' && editing && !dateError) {
       onAction({ operation: 'update', event_id: editing.id, date, amount_cents: amountCents }, 'Сохранить событие плана');
     }
+    if (mode === 'create' && !dateError && !endDateError && !intervalError && !occurrencesError) {
+      const trimmedLabel = planLabel.trim();
+      const trimmedEnd = endDate.trim();
+      const freqLabel = planFrequencies.find((f) => f.id === frequency)?.label ?? '';
+      onAction({
+        operation: 'add',
+        kind,
+        date,
+        amount_cents: amountCents,
+        frequency,
+        ...(frequency !== 'once' && trimmedEnd ? { end_date: trimmedEnd } : {}),
+        ...(frequency === 'every_n_days' ? { interval_days: parsedInterval } : {}),
+        ...(frequency !== 'once' && !trimmedEnd && parsedOccurrences ? { occurrences: parsedOccurrences } : {}),
+        ...(trimmedLabel ? { label: trimmedLabel } : {}),
+      }, `В план · ${money(amountCents)}${frequency !== 'once' ? ` (${freqLabel.toLowerCase()})` : ''}`);
+      setMode(undefined);
+    }
   }
 
   const form = mode && (
     <View style={s.conditional}>
       <Text style={s.cardTitle}>
-        {mode === 'prepare' ? 'Параметры нового платежа' : mode === 'compare' ? 'Дата для сравнения' : 'Изменить событие плана'}
+        {mode === 'prepare'
+          ? 'Параметры нового платежа'
+          : mode === 'compare'
+            ? 'Дата для сравнения'
+            : mode === 'create'
+              ? 'Создать плановое событие или серию'
+              : 'Изменить событие плана'}
       </Text>
+      {mode === 'create' && (
+        <>
+          <View style={s.field}>
+            <Text style={s.small}>Тип события</Text>
+            <View style={s.composerTools}>
+              <Action label="Списание (расход)" selected={kind === 'expense'}
+                variant={kind === 'expense' ? 'primary' : 'outline'}
+                onPress={() => setKind('expense')} disabled={busy} />
+              <Action label="Поступление (допущение)" selected={kind === 'receipt'}
+                variant={kind === 'receipt' ? 'primary' : 'outline'}
+                onPress={() => setKind('receipt')} disabled={busy} />
+            </View>
+          </View>
+          <View style={s.field}>
+            <Text style={s.small}>Периодичность</Text>
+            <View style={s.composerTools}>
+              {planFrequencies.map((item) => (
+                <Action key={item.id} label={item.label} selected={frequency === item.id}
+                  variant={frequency === item.id ? 'primary' : 'outline'}
+                  onPress={() => setFrequency(item.id)} disabled={busy} />
+              ))}
+            </View>
+          </View>
+          <ForecastInput label="Название / назначение (необязательно)" value={planLabel}
+            onChange={setPlanLabel} placeholder="Например, Аренда или ООО Бета" busy={busy} />
+        </>
+      )}
       {mode === 'prepare' && (
         <View style={s.field}>
           <Text style={s.small}>Получатель из справочника</Text>
@@ -439,8 +557,22 @@ function ForecastControls({ data, busy, onAction }: {
         </View>
       )}
       {mode !== 'prepare' && (
-        <ForecastInput label={mode === 'compare' ? 'Дата поздней оплаты' : 'Дата события'} value={date}
+        <ForecastInput label={mode === 'compare' ? 'Дата поздней оплаты' : mode === 'create' ? 'Дата начала' : 'Дата события'} value={date}
           onChange={setDate} placeholder="ГГГГ-ММ-ДД" busy={busy} error={checked ? dateError : undefined} />
+      )}
+      {mode === 'create' && frequency === 'every_n_days' && (
+        <ForecastInput label="Повторять каждые N дней" value={intervalDays} onChange={setIntervalDays}
+          busy={busy} decimal error={checked ? intervalError : undefined} />
+      )}
+      {mode === 'create' && frequency !== 'once' && (
+        <>
+          <ForecastInput label="До даты (необязательно)" value={endDate} onChange={setEndDate}
+            placeholder="ГГГГ-ММ-ДД" busy={busy} error={checked ? endDateError : undefined} />
+          {!endDate.trim() && (
+            <ForecastInput label="Количество повторов (1–60)" value={occurrences} onChange={setOccurrences}
+              busy={busy} decimal error={checked ? occurrencesError : undefined} />
+          )}
+        </>
       )}
       <ForecastInput label="Сумма, BYN" value={amount} onChange={setAmount} busy={busy} decimal
         error={checked && !amountCents ? 'Введите положительную сумму до 1 000 000 000 000 BYN с точностью до копеек.' : undefined} />
@@ -453,7 +585,7 @@ function ForecastControls({ data, busy, onAction }: {
       )}
       {mode === 'compare' && <Text style={s.small}>Отложенная дата используется только в расчёте.</Text>}
       <View style={s.composerTools}>
-        <Action label={mode === 'prepare' ? 'Проверить и подготовить' : mode === 'compare' ? 'Рассчитать обе даты' : 'Сохранить'}
+        <Action label={mode === 'prepare' ? 'Проверить и подготовить' : mode === 'compare' ? 'Рассчитать обе даты' : mode === 'create' ? 'Добавить в план' : 'Сохранить'}
           onPress={submit} disabled={busy} variant="primary" icon="checkmark" />
         <Action label="Закрыть форму" onPress={() => { setMode(undefined); setEditing(undefined); }} disabled={busy} />
       </View>
@@ -463,6 +595,8 @@ function ForecastControls({ data, busy, onAction }: {
   return (
     <>
       <View style={s.composerTools}>
+        <Action label="Добавить в план" onPress={() => openForm('create')} disabled={busy}
+          icon="add-circle-outline" variant="outline" expanded={mode === 'create'} />
         {canPrepare && !!data.forecast_recipients?.length && (
           <Action label="Подготовить платёж по прогнозу" onPress={() => openForm('prepare')} disabled={busy}
             icon="receipt-outline" variant="outline" expanded={mode === 'prepare'} />
@@ -482,9 +616,14 @@ function ForecastControls({ data, busy, onAction }: {
       {mode !== 'edit' && form}
       {!!data.plan_events?.length && (
         <View style={s.conditional}>
-          <Text style={s.cardTitle}>События плана по этому счёту</Text>
+          <View style={s.composerTools}>
+            <Text style={[s.cardTitle, s.flex]}>События плана по этому счёту</Text>
+            <Action label="Очистить план" onPress={() => onAction({ operation: 'clear_plan' }, 'Очистить план')}
+              disabled={busy} icon="trash-outline" variant="outline" />
+          </View>
           {data.plan_events.map((event) => {
-            const label = event.kind === 'receipt' ? 'Поступление · допущение' : 'Списание';
+            const baseLabel = event.kind === 'receipt' ? 'Поступление · допущение' : 'Списание';
+            const label = event.label ? `${baseLabel} · ${event.label}` : baseLabel;
             const details = `${day(event.date)} · ${money(event.amount_cents)}`;
             return (
               <View key={event.id} style={s.event}>
@@ -532,6 +671,8 @@ function ForecastCard({ data, onOpen }: { data: ChatData; onOpen: OpenDocument }
       <Text style={s.small}>{afterLabel}</Text>
       <Amount label="Доступно сейчас" cents={data.balance_cents} />
       <Amount label="Предполагаемый расход" cents={data.amount_cents} />
+      <Amount label="Плановые списания" cents={data.known_expenses_cents || undefined} />
+      <Amount label="Ожидаемые поступления (допущение)" cents={data.planned_receipts_cents || undefined} />
       <Amount label="Заданный резерв" cents={data.reserve_cents} />
       {calendarKnown && (
         <>
@@ -548,6 +689,27 @@ function ForecastCard({ data, onOpen }: { data: ChatData; onOpen: OpenDocument }
       )}
       {data.calendar_status === 'empty' && <Text style={s.small}>В заданном плане нет списаний на этот период.</Text>}
       {data.hold_link_unknown && <Text style={s.small}>Связь между планом и текущими банковскими резервами неизвестна.</Text>}
+      {!!data.period_breakdown?.length && (
+        <View style={s.conditional}>
+          <Text style={s.cardTitle}>Бюджет по периодам</Text>
+          {data.period_breakdown.map((bucket) => (
+            <View key={bucket.start_date} style={s.timelineRow}>
+              <View style={[s.timelineDot, bucket.closing_balance_cents < 0 && s.dangerDot]} />
+              <View style={s.flex}>
+                <Text style={s.small}>{bucket.label}</Text>
+                {(bucket.expenses_cents > 0 || bucket.receipts_cents > 0) && (
+                  <Text style={s.small}>
+                    {bucket.expenses_cents > 0 ? `−${money(bucket.expenses_cents)}` : ''}
+                    {bucket.expenses_cents > 0 && bucket.receipts_cents > 0 ? ' · ' : ''}
+                    {bucket.receipts_cents > 0 ? `+${money(bucket.receipts_cents)} (доп.)` : ''}
+                  </Text>
+                )}
+              </View>
+              <Text style={s.fieldValue}>{money(bucket.closing_balance_cents)}</Text>
+            </View>
+          ))}
+        </View>
+      )}
       {data.trajectory?.length ? <Trajectory rows={data.trajectory} onOpen={onOpen} /> : null}
       {!calendarKnown && data.horizon && <Text style={s.small}>Для оценки всего периода добавьте даты и суммы будущих списаний.</Text>}
       {data.conditional && (
@@ -646,8 +808,10 @@ const eventNames: Record<string, string> = {
   'payment.structure_invalid': 'Поручение не прошло проверку структуры',
   'payment.duplicate_warning': 'Показано предупреждение о возможном дубле',
   'payment.duplicate_acknowledged': 'Пользователь решил продолжить после предупреждения',
+  'forecast.plan_added': 'Добавлены события в план',
   'forecast.plan_updated': 'Событие плана изменено',
   'forecast.plan_removed': 'Событие плана удалено',
+  'forecast.plan_cleared': 'План очищен',
   'forecast.prepare': 'Данные прогноза перепроверены для черновика',
   'context.reasoning_chain': 'Цепочка рассуждений по контексту диалога',
   'chat.read.completed': 'Выборка данных выполнена',

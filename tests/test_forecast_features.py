@@ -162,3 +162,108 @@ class ForecastActionTests(unittest.TestCase):
         self.assertEqual(comparison["later"]["first_reserve_shortfall_date"], "2026-12-07")
         self.assertIsNone(comparison["conditional_later"]["first_reserve_shortfall_date"])
         self.assertEqual(comparison["today"]["horizon_balance_cents"], comparison["later"]["horizon_balance_cents"])
+
+    def test_extended_recurring_plan_with_active_draft_and_add_clear_actions(self):
+        active_draft = {
+            "id": "draft-1",
+            "trace_id": "trace-1",
+            "payment": {
+                "account": self.account,
+                "amount_cents": 10_000,
+                "recipient_name": "ООО Бета",
+                "purpose": "тест",
+            },
+        }
+        res = chat.handle_chat(
+            self.db,
+            CLIENT,
+            "С учётом этого платежа каждую неделю просчитай бюджет до конца этого месяца.",
+            today=date(2026, 12, 2),
+            intent="forecast",
+            active_draft=active_draft,
+        )
+        self.assertEqual(res["state"], "clarification")
+        self.assertEqual(res["message"], "Выберите расчётный счёт.")
+
+        chosen = chat.handle_chat(
+            self.db,
+            CLIENT,
+            "",
+            today=date(2026, 12, 2),
+            context=res["context"],
+            choice="1",
+            active_draft=active_draft,
+        )
+        self.assertEqual(chosen["state"], "forecast")
+        data = chosen["data"]
+        self.assertEqual(data["horizon"], "2026-12-31")
+        self.assertEqual([ev["date"] for ev in data["plan_events"]], [
+            "2026-12-02", "2026-12-09", "2026-12-16", "2026-12-23", "2026-12-30",
+        ])
+        self.assertEqual(data["known_expenses_cents"], 50_000)
+        self.assertEqual(len(data["period_breakdown"]), 5)
+        self.assertEqual(data["horizon_balance_cents"], data["balance_cents"] - 50_000)
+
+        # Add a biweekly receipt series via forecast_action("add") and verify horizon extends automatically.
+        added = chat.handle_chat(
+            self.db,
+            CLIENT,
+            "",
+            today=date(2026, 12, 2),
+            context=chosen["context"],
+            forecast_events={self.account: chosen["forecast_events"]},
+            forecast_action={
+                "operation": "add",
+                "kind": "receipt",
+                "date": "2026-12-05",
+                "frequency": "biweekly",
+                "occurrences": 3,
+                "amount_cents": 30_000,
+                "label": "Выручка",
+            },
+        )
+        self.assertEqual(added["state"], "forecast")
+        self.assertEqual(added["data"]["horizon"], "2027-01-02")
+        self.assertEqual(added["data"]["planned_receipts_cents"], 90_000)
+        self.assertTrue(any(f.get("event") == "forecast.plan_added" for f in added["facts"]))
+
+        cleared = chat.handle_chat(
+            self.db,
+            CLIENT,
+            "",
+            today=date(2026, 12, 2),
+            context=added["context"],
+            forecast_events={self.account: added["forecast_events"]},
+            forecast_action={"operation": "clear_plan"},
+        )
+        self.assertEqual(cleared["data"]["plan_events"], [])
+        self.assertTrue(any(f.get("event") == "forecast.plan_cleared" for f in cleared["facts"]))
+
+    def test_chat_named_recurring_plan_creation_and_clear(self):
+        created = chat.handle_chat(
+            self.db,
+            CLIENT,
+            "Создай план до конца этого месяца: каждую пятницу расход 200 за доставку, 15.12 поступление 1000",
+            today=date(2026, 12, 2),
+            account=self.account,
+            intent="forecast",
+        )
+        self.assertEqual(created["state"], "forecast")
+        self.assertEqual(created["data"]["horizon"], "2026-12-31")
+        # Fridays in Dec 2026 starting Dec 2: 4, 11, 18, 25 -> 4 * 200 = 800 BYN
+        fridays = [ev for ev in created["data"]["plan_events"] if ev["kind"] == "expense"]
+        self.assertEqual([ev["date"] for ev in fridays], ["2026-12-04", "2026-12-11", "2026-12-18", "2026-12-25"])
+        self.assertEqual(created["data"]["known_expenses_cents"], 80_000)
+        self.assertEqual(created["data"]["planned_receipts_cents"], 100_000)
+        self.assertTrue(all("доставк" in (ev.get("label") or "") for ev in fridays))
+
+        cleared = chat.handle_chat(
+            self.db,
+            CLIENT,
+            "Очисти план до конца этого месяца",
+            today=date(2026, 12, 2),
+            account=self.account,
+            intent="forecast",
+            forecast_events={self.account: created["forecast_events"]},
+        )
+        self.assertEqual(cleared["data"]["plan_events"], [])
