@@ -364,7 +364,8 @@ def _call_local_llm(url, request, *, model_key=None, timeout=None, max_bytes=327
     try:
         target = urlsplit(url)
         if (
-            target.scheme != "http" or target.hostname not in {"localhost", "127.0.0.1", "::1", "llama"}
+            target.scheme != "http"
+            or target.hostname not in {"localhost", "127.0.0.1", "::1", "host.docker.internal"}
             or not target.path.endswith("/chat/completions") or target.query or target.fragment
             or target.username is not None
         ):

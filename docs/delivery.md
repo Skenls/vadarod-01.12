@@ -16,11 +16,11 @@
   (cd frontend/frontend && npm ci && npx expo export --platform web)
   uv run --locked --env-file .env uvicorn backend.web:create_web_app --factory --host 127.0.0.1 --port 8000 --no-access-log
   ```
-- **Запуск в Docker Compose (`llama` + `whisper` + `backend` + Metro для Expo Go)**:
+- **Запуск в Docker Compose (`whisper` + `backend` + Metro для Expo Go)**. Сначала поднимите [нативный `llama-server` с Metal](project-plan.md#qwen-на-macos).
   ```bash
   docker compose up --build
   ```
-  Порты `11434` (`llama`), `9000` (`whisper`), `8000` (`backend`) и `8081` (`expo`) на хосте привязаны к `127.0.0.1`. Контейнер `llama` работает с расширенным контекстом `LLAMA_CTX_SIZE=32768` (`LLAMA_CONTEXT_MEMORY_MB=2048` МБ в `.env`), а `whisper` работает полностью офлайн по смонтированному пути `WHISPER_MODEL_DIR` (`WHISPER_MODEL_PATH=/whisper-models/large-v3-turbo`). Контейнер `expo` запускается в режиме `--tunnel` с проксированием `/api/*` и `/healthz` на `http://backend:8000` для быстрого показа на телефоне через QR в Expo Go.
+  Порты `11434` (`llama`), `9000` (`whisper`), `8000` (`backend`) и `8081` (`expo`) на хосте привязаны к `127.0.0.1`. Бэкенд обращается к нативной Qwen через `http://host.docker.internal:11434/v1`. Контекст модели составляет 32 768 токенов. Сервис `whisper` работает полностью офлайн по смонтированному пути `WHISPER_MODEL_DIR` (`WHISPER_MODEL_PATH=/whisper-models/large-v3-turbo`). Контейнер `expo` запускается в режиме `--tunnel` с проксированием `/api/*` и `/healthz` на `http://backend:8000` для быстрого показа на телефоне через QR в Expo Go.
 - **Сброс состояния стенда**:
   - Локальный запуск: удалите файл SQLite, указанный в `VADAROD_DB` (по умолчанию `.var/demo.sqlite3`), заново выполните `uv run --locked --env-file .env python -m backend.archive` и перезапустите `uvicorn`.
   - Docker Compose: `docker compose down -v && docker compose up --build` (удаляет том `vadarod_var` и при старте импортирует пакет заново).
@@ -29,7 +29,7 @@
 
 ### Закреплённые версии модели и зависимостей
 
-- **Локальная модель (`docker-compose.yml`, `.env.example`)**: `Qwen3.5-4B-Q4_K_M.gguf` (`ghcr.io/ggml-org/llama.cpp:server`, alias `Qwen3.5-4B` / `qwen3:4b`, `--ctx-size 32768`, `--flash-attn on`, `--cache-type-k q8_0`, `--cache-type-v q8_0`, бюджет `LLAMA_CONTEXT_MEMORY_MB=2048`, `--parallel 1`, `--reasoning off`, `--reasoning-budget 0`) и офлайн-сервис `whisper` (`Dockerfile.whisper`, `faster-whisper==1.2.1`, смонтированный путь `WHISPER_MODEL_PATH=/whisper-models/large-v3-turbo`, `compute_type=int8`, `beam_size=5`, `language=ru`, `local_files_only=True`).
+- **Локальная модель на macOS**: `Qwen3.5-4B-Q4_K_M.gguf` (`llama-server` 0.9.0, сборка 12110, Metal, `--n-gpu-layers all`, alias `Qwen3.5-4B`, `--ctx-size 32768`, `--flash-attn on`, `--cache-type-k q8_0`, `--cache-type-v q8_0`, бюджет `LLAMA_CONTEXT_MEMORY_MB=2048`, `--parallel 1`, `--reasoning off`, `--reasoning-budget 0`) и офлайн-сервис `whisper` (`Dockerfile.whisper`, `faster-whisper==1.2.1`, смонтированный путь `WHISPER_MODEL_PATH=/whisper-models/large-v3-turbo`, `compute_type=int8`, `beam_size=5`, `language=ru`, `local_files_only=True`).
 - **Python (`pyproject.toml`, `uv.lock`)**: `Python >= 3.12`, `fastapi==0.165.0`, `httpx2==2.17.0`, `pydantic==2.14.4`, `python-multipart==0.0.34`, `starlette==1.10.0`, `uvicorn==0.55.0`.
 - **Мобильный и веб-клиент (`frontend/frontend/package.json`, `package-lock.json`)**: `expo ~58.1.0`, `expo-audio ~58.0.12`, `expo-router ~58.0.33`, `react 19.3.0`, `react-native 0.88.1`, `react-native-web ~0.21.4`, `typescript ~6.0.3`.
 

@@ -1,46 +1,4 @@
 services:
-  llama:
-    image: ghcr.io/ggml-org/llama.cpp:server
-    env_file:
-      - path: .env
-        required: false
-    environment:
-      LLAMA_CONTEXT_MEMORY_MB: ${LLAMA_CONTEXT_MEMORY_MB:-2048}
-    ports:
-      - "127.0.0.1:11434:11434"
-    volumes:
-      - ${HF_CACHE_DIR:-~/.cache/huggingface/hub}:/models:ro
-    command:
-      - --host
-      - 0.0.0.0
-      - --port
-      - "11434"
-      - --model
-      - ${LLAMA_MODEL_PATH:-/models/models--unsloth--Qwen3.5-4B-GGUF/snapshots/e87f176479d0855a907a41277aca2f8ee7a09523/Qwen3.5-4B-Q4_K_M.gguf}
-      - --alias
-      - ${OPENAI_MODEL:-Qwen3.5-4B}
-      - --ctx-size
-      - ${LLAMA_CTX_SIZE:-32768}
-      - --flash-attn
-      - ${LLAMA_FLASH_ATTN:-on}
-      - --cache-type-k
-      - ${LLAMA_KV_CACHE_TYPE:-q8_0}
-      - --cache-type-v
-      - ${LLAMA_KV_CACHE_TYPE:-q8_0}
-      - --parallel
-      - "1"
-      - --reasoning
-      - "off"
-      - --reasoning-budget
-      - "0"
-    healthcheck:
-      test: ["CMD", "curl", "-f", "http://127.0.0.1:11434/health"]
-      interval: 10s
-      timeout: 5s
-      retries: 5
-      start_period: 20s
-    restart: unless-stopped
-
   whisper:
     build:
       context: .
@@ -78,7 +36,7 @@ services:
         required: false
     environment:
       VADAROD_DB: /app/.var/demo.sqlite3
-      OPENAI_BASE_URL: http://llama:11434/v1
+      OPENAI_BASE_URL: http://host.docker.internal:11434/v1
       OPENAI_MODEL: ${OPENAI_MODEL:-Qwen3.5-4B}
       OPENAI_TIMEOUT_SECONDS: ${OPENAI_TIMEOUT_SECONDS:-60}
       LLAMA_CTX_SIZE: ${LLAMA_CTX_SIZE:-32768}
@@ -92,7 +50,6 @@ services:
     volumes:
       - vadarod_var:/app/.var
     depends_on:
-      - llama
       - whisper
     restart: unless-stopped
 

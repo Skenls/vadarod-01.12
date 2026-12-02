@@ -10,6 +10,24 @@
 
 Нужны Python 3.12+, `uv`, Node.js 24 и npm. Выполните из корня репозитория.
 
+### Qwen на macOS
+
+Qwen запускается нативно через `llama-server`. На Mac с Apple Silicon это задействует Metal и сокращает задержку классификации и прохода по истории. Docker Desktop обращается к хосту через `host.docker.internal`. Сам сервер слушает только `127.0.0.1:11434`.
+
+Используйте установленный `llama-server` с поддержкой Metal и локальный файл `Qwen3.5-4B-Q4_K_M.gguf`. В отдельном терминале выполните команду, подставив путь к своим весам при необходимости.
+
+```bash
+LLAMA_GGUF="$HOME/.cache/huggingface/hub/models--unsloth--Qwen3.5-4B-GGUF/snapshots/e87f176479d0855a907a41277aca2f8ee7a09523/Qwen3.5-4B-Q4_K_M.gguf"
+llama-server --host 127.0.0.1 --port 11434 --model "$LLAMA_GGUF" \
+  --alias Qwen3.5-4B --ctx-size 32768 --flash-attn on \
+  --cache-type-k q8_0 --cache-type-v q8_0 --parallel 1 \
+  --reasoning off --reasoning-budget 0 --n-gpu-layers all
+```
+
+Сверьте `--alias` и `--ctx-size` с `OPENAI_MODEL` и `LLAMA_CTX_SIZE` в `.env`. Для проверки добавьте при запуске `--log-verbosity 4` и найдите в логе устройство Metal и строки выгрузки слоёв на GPU. Дождитесь ответа `{"status":"ok"}` от `curl -fsS http://127.0.0.1:11434/health`. [Результаты проверки и замеры](validation.md#проверка-чата-с-живой-моделью).
+
+### Запуск бэкенда и клиента
+
 ```bash
 test -f .env || cp .env.example .env
 uv sync --locked
@@ -18,17 +36,19 @@ uv run --locked --env-file .env python -m backend.archive
 uv run --locked --env-file .env uvicorn backend.web:create_web_app --factory --host 127.0.0.1 --port 8000 --no-access-log
 ```
 
-Для запуска всего стенда в Docker (`llama` + `whisper` + `backend` + `expo` в режиме `--tunnel` с выводом QR-кода) используются [docker-compose.yml](../docker-compose.yml), [Dockerfile.backend](../Dockerfile.backend), [Dockerfile.whisper](../Dockerfile.whisper) и [Dockerfile.expo](../Dockerfile.expo).
+Для запуска `whisper`, `backend` и `expo` в Docker используйте [docker-compose.yml](../docker-compose.yml), [Dockerfile.backend](../Dockerfile.backend), [Dockerfile.whisper](../Dockerfile.whisper) и [Dockerfile.expo](../Dockerfile.expo).
 
 ```bash
 docker compose up --build
 ```
 
-Контейнер `llama` по умолчанию использует расширенное окно контекста `LLAMA_CTX_SIZE=32768` (`LLAMA_CONTEXT_MEMORY_MB=2048` МБ бюджета под KV-кэш `q8_0` и расчёт, настраивается в `.env`). Сервис `whisper` монтирует `${WHISPER_MODEL_DIR:-./cache}:/whisper-models:ro` с путём `${WHISPER_MODEL_PATH:-/whisper-models/large-v3-turbo}` и запускается строго офлайн (`local_files_only=True`, без скачивания весов при сборке или старте). Для работы голосового ввода скачайте модель в игнорируемый каталог `cache/` в корне проекта: `uv tool run --from huggingface_hub hf download mobiuslabsgmbh/faster-whisper-large-v3-turbo --local-dir ./cache/large-v3-turbo`. Контейнер `expo` монтирует `${EXPO_HOME_DIR:-~/.expo}` и при отсутствии активной сессии (`expo whoami`) автоматически выполняет вход перед стартом (`EXPO_TOKEN`, `EXPO_USERNAME`/`EXPO_PASSWORD` или интерактивный `expo login --no-browser` при наличии TTY). Запросы `/api/*` и `/healthz` в dev/tunnel-режиме автоматически проксируются через Metro ([metro.config.js](../frontend/frontend/metro.config.js) → `EXPO_INTERNAL_API_URL=http://backend:8000`), поэтому ручная привязка к IP машины не требуется. Порты `llama`, `whisper`, `backend` и хостовый `8081` остаются на loopback. Для обновления мобильного бандла выполните `docker compose up -d --build expo` и возьмите актуальный QR из `docker compose logs --tail=80 expo`. (Решение восстановить `--tunnel` и добавить расширенный контекст с офлайн-Whisper принято 2 декабря 2026 года, см. [D7](tz-remediation.md#d7-обновлено-по-решению-демо).)
+При обновлении старого стенда остановите прежний контейнер `llama` перед запуском нативного сервера, чтобы освободить порт 11434. Для первого запуска обновлённого Compose добавьте `--remove-orphans`, чтобы удалить остановленный контейнер.
+
+Сервис `whisper` монтирует `${WHISPER_MODEL_DIR:-./cache}:/whisper-models:ro` с путём `${WHISPER_MODEL_PATH:-/whisper-models/large-v3-turbo}` и запускается строго офлайн (`local_files_only=True`, без скачивания весов при сборке или старте). Для работы голосового ввода скачайте модель в игнорируемый каталог `cache/` в корне проекта: `uv tool run --from huggingface_hub hf download mobiuslabsgmbh/faster-whisper-large-v3-turbo --local-dir ./cache/large-v3-turbo`. Контейнер `expo` монтирует `${EXPO_HOME_DIR:-~/.expo}` и при отсутствии активной сессии (`expo whoami`) автоматически выполняет вход перед стартом (`EXPO_TOKEN`, `EXPO_USERNAME`/`EXPO_PASSWORD` или интерактивный `expo login --no-browser` при наличии TTY). Запросы `/api/*` и `/healthz` в dev/tunnel-режиме автоматически проксируются через Metro ([metro.config.js](../frontend/frontend/metro.config.js) → `EXPO_INTERNAL_API_URL=http://backend:8000`), поэтому ручная привязка к IP машины не требуется. Опубликованные порты `whisper`, `backend` и `expo` привязаны к loopback. Для обновления мобильного бандла выполните `docker compose up -d --build expo` и возьмите актуальный QR из `docker compose logs --tail=80 expo`. (Решение восстановить `--tunnel` и добавить расширенный контекст с офлайн-Whisper принято 2 декабря 2026 года, см. [D7](tz-remediation.md#d7-обновлено-по-решению-демо).)
 
 Откройте [локальное демо](http://127.0.0.1:8000), нажмите «Войти в демо», затем плавающую кнопку чата справа внизу. Счета и документы берутся из того же профиля, который использует чат. Между организациями можно переключаться из шапки. P1, P2 и прогноз удобно запускать из подсказок в чате. Для работы в режиме разработки можно запустить `backend.api:create_app` вместо `backend.web:create_web_app` и выполнить `npm run web -- --localhost --port 8081` из `frontend/frontend`.
 
-`.env` читается через `uv run --env-file`. Для текстового чата укажите локальный OpenAI-совместимый сервер с префиксом API и имя загруженной модели. Для Qwen из Docker Compose настройки локально запущенного бэкенда выглядят так.
+`.env` читается через `uv run --env-file`. Для бэкенда, запущенного на хосте, используйте следующие настройки. В Docker Compose адрес переопределяется на `http://host.docker.internal:11434/v1`.
 
 ```dotenv
 OPENAI_BASE_URL=http://127.0.0.1:11434/v1
