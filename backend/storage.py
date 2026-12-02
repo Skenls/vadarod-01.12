@@ -56,6 +56,20 @@ CREATE TABLE IF NOT EXISTS demo_events (
     result TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS events_trace ON demo_events(trace_id, id);
+CREATE TABLE IF NOT EXISTS chat_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session TEXT NOT NULL REFERENCES demo_sessions(token_hash),
+    client_id INTEGER NOT NULL,
+    trace_id TEXT NOT NULL REFERENCES chat_traces(id),
+    turn_number INTEGER NOT NULL,
+    created_at REAL NOT NULL,
+    intent TEXT,
+    state TEXT NOT NULL,
+    user_message TEXT NOT NULL,
+    assistant_message TEXT NOT NULL,
+    snapshot TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS chat_history_session ON chat_history(session, client_id, turn_number);
 """
 
 

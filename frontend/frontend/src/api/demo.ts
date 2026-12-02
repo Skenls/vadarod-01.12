@@ -125,6 +125,69 @@ export async function demoRequest<T>(path: string, body?: unknown): Promise<T> {
   return payload as T;
 }
 
+export type SpeechTranscription = {
+  text: string;
+  language: string;
+  duration?: number | null;
+  simulation: true;
+};
+
+function fileExtensionForMime(mimeType?: string): string {
+  const clean = (mimeType || '').split(';')[0].trim().toLowerCase();
+  if (clean.includes('mp4') || clean.includes('m4a')) return '.m4a';
+  if (clean.includes('ogg') || clean.includes('opus')) return '.ogg';
+  if (clean.includes('wav')) return '.wav';
+  if (clean.includes('mpeg') || clean.includes('mp3')) return '.mp3';
+  return '.webm';
+}
+
+export async function transcribeSpeech(uri: string, mimeType?: string): Promise<SpeechTranscription> {
+  const url = `${apiBaseUrl()}/api/speech/transcribe`;
+  const form = new FormData();
+  const isBrowserUri = uri.startsWith('blob:') || uri.startsWith('data:');
+  if (isBrowserUri) {
+    const media = await fetch(uri);
+    const blob = await media.blob();
+    const resolvedType = mimeType || blob.type || 'audio/webm';
+    form.append('file', blob, `voice${fileExtensionForMime(resolvedType)}`);
+  } else {
+    const resolvedType = mimeType || 'audio/m4a';
+    const ext = uri.match(/\.[a-z0-9]+$/i)?.[0] ?? fileExtensionForMime(resolvedType);
+    form.append('file', { uri, name: `voice${ext}`, type: resolvedType } as unknown as Blob);
+  }
+  const headers: Record<string, string> = {};
+  if (sessionToken) {
+    headers['X-Demo-Session'] = sessionToken;
+  }
+  let response: Response;
+  try {
+    response = await fetch(url, {
+      method: 'POST',
+      credentials: 'include',
+      headers: Object.keys(headers).length ? headers : undefined,
+      body: form,
+    });
+  } catch {
+    throw new DemoApiError(0, 'Локальный сервер недоступен. Проверьте подключение и повторите запись');
+  }
+  const nextToken = response.headers.get('x-demo-session');
+  if (nextToken) {
+    sessionToken = nextToken;
+  }
+  const payload = await response.json().catch(() => undefined);
+  if (!response.ok) {
+    throw new DemoApiError(
+      response.status,
+      typeof payload?.detail === 'string' ? payload.detail : 'Не удалось распознать голосовую команду',
+      typeof payload?.code === 'string' ? payload.code : undefined,
+    );
+  }
+  if (!payload || typeof payload.text !== 'string') {
+    throw new DemoApiError(response.status, 'Получен неожиданный ответ сервиса распознавания речи');
+  }
+  return payload as SpeechTranscription;
+}
+
 export function getDemoDocument(id: number): Promise<DemoDocument> {
   return demoRequest<DemoDocument>(`/api/documents/${id}?view=demo`);
 }

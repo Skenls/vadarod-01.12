@@ -12,8 +12,9 @@ import {
   View,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
+import { AudioModule, RecordingPresets, setAudioModeAsync, useAudioRecorder, useAudioRecorderState } from 'expo-audio';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { DemoApiError, demoRequest, getDemoDocument } from '../api/demo';
+import { DemoApiError, demoRequest, getDemoDocument, transcribeSpeech } from '../api/demo';
 import { SvgIcons } from '../assets/apkAssets';
 import { C } from '../styles';
 import { Fonts } from '../theme/fonts';
@@ -163,6 +164,21 @@ type AuditEntry = Calculation & Pick<Forecast, 'today' | 'payment_day' | 'horizo
   historical_account?: string;
   directory?: { recipient_id: string | number; account: string }[];
   model?: string;
+  referenced_turns?: number[];
+  changes?: string[];
+  steps?: string[];
+  context_window_tokens?: number;
+};
+type ReasoningChain = {
+  mode: 'recall' | 'modify';
+  context_window_tokens: number;
+  context_memory_mb?: number;
+  history_turns_count: number;
+  referenced_turns: number[];
+  referenced_summaries?: { turn_number: number; trace_id: string; summary: string }[];
+  changes?: string[];
+  steps: string[];
+  source?: string;
 };
 type Explanation = { trace_id: string; summary?: string; facts: AuditEntry[]; events: AuditEntry[]; payment_status?: PaymentStatus };
 type ChatData = Calculation & Forecast & Partial<Explanation> & {
@@ -176,6 +192,8 @@ type ChatData = Calculation & Forecast & Partial<Explanation> & {
   bic_comparison?: string;
   draft?: Draft;
   recipient?: { name: string; unp: string; account: string; bic: string; bank: string | null };
+  reasoning_chain?: ReasoningChain;
+  recalled_turns?: number[];
 };
 type Response = {
   trace_id: string | null;
@@ -630,8 +648,54 @@ const eventNames: Record<string, string> = {
   'forecast.plan_updated': 'Событие плана изменено',
   'forecast.plan_removed': 'Событие плана удалено',
   'forecast.prepare': 'Данные прогноза перепроверены для черновика',
+  'context.reasoning_chain': 'Цепочка рассуждений по контексту диалога',
   'payment.ineligible_request': 'Команда требует уточнения', 'payment.unsupported_parameters': 'Неподдерживаемые параметры платежа',
 };
+
+function ReasoningChainCard({ chain }: { chain: ReasoningChain }) {
+  const windowLabel = chain.context_window_tokens >= 1024
+    ? `${Math.round(chain.context_window_tokens / 1024)}K токенов`
+    : `${chain.context_window_tokens} токенов`;
+  return (
+    <Card tone="accent">
+      <View style={s.inline}>
+        <View style={s.cardIcon}><SvgIcons.AiStarsIcon width={19} height={19} accessible={false} /></View>
+        <View style={s.flex}>
+          <Text style={s.cardTitle}>Цепочка рассуждений</Text>
+          <Text style={s.small}>
+            Окно {windowLabel} · {chain.history_turns_count} сообщ. в памяти
+          </Text>
+        </View>
+      </View>
+      {!!chain.referenced_summaries?.length && (
+        <View style={s.conditional}>
+          <Text style={s.fieldValue}>Опора на ранние сообщения</Text>
+          {chain.referenced_summaries.map((item) => (
+            <Field key={item.turn_number} label={`Сообщение №${item.turn_number}`} value={item.summary} />
+          ))}
+        </View>
+      )}
+      {!!chain.changes?.length && (
+        <View style={s.conditional}>
+          <Text style={s.fieldValue}>Применённые изменения</Text>
+          {chain.changes.map((change, index) => (
+            <Text key={index} style={s.small}>• {change}</Text>
+          ))}
+        </View>
+      )}
+      {!!chain.steps?.length && (
+        <View style={s.timeline}>
+          {chain.steps.map((step, index) => (
+            <View key={index} style={s.timelineRow}>
+              <View style={s.timelineDot} />
+              <Text style={[s.small, s.flex]}>{step}</Text>
+            </View>
+          ))}
+        </View>
+      )}
+    </Card>
+  );
+}
 
 function AuditRow({ entry, onOpen }: { entry: AuditEntry; onOpen: OpenDocument }) {
   const status = entry.http_status ?? entry.status;
@@ -656,6 +720,11 @@ function AuditRow({ entry, onOpen }: { entry: AuditEntry; onOpen: OpenDocument }
       <Field label="Баланс получен" value={entry.observed_at ? momentFormat.format(new Date(entry.observed_at)) : undefined} />
       <Field label="Счёт в истории" value={entry.historical_account} />
       {entry.directory?.map((record) => <Field key={record.recipient_id} label={`Справочник · № ${record.recipient_id}`} value={record.account} />)}
+      {!!entry.referenced_turns?.length && (
+        <Field label="Связанные сообщения" value={entry.referenced_turns.map((turn) => `№${turn}`).join(', ')} />
+      )}
+      {entry.changes?.map((change, index) => <Text key={index} style={s.small}>• {change}</Text>)}
+      {entry.steps?.map((step, index) => <Text key={index} style={s.small}>{step}</Text>)}
       {futurePayment ? (
         <Amount label={`Остаток после расхода · ${day(futurePayment)}`} cents={entry.after_cents} />
       ) : entry.after_cents !== undefined && entry.balance_cents !== undefined && entry.amount_cents !== undefined ? (
@@ -1032,6 +1101,7 @@ function Reply({
     <View style={s.assistant}>
       <Text style={s.actor}>Ассистент</Text>
       <View style={s.bubble}><Text style={s.body} accessibilityLiveRegion="polite">{reply.message}</Text></View>
+      {data.reasoning_chain && <ReasoningChainCard chain={data.reasoning_chain} />}
       {reply.state === 'balance' && (
         <Card tone="accent">
           <Text style={s.cardTitle}>Доступный остаток</Text>
@@ -1198,8 +1268,13 @@ function PaymentChatSession({ visible, onClose, onOpenDocument, clientId, recipi
   const [lastCommand, setLastCommand] = useState<ChatCommand>();
   const [choicesExpanded, setChoicesExpanded] = useState(false);
   const [termsExpanded, setTermsExpanded] = useState(false);
+  const [voiceBusy, setVoiceBusy] = useState(false);
+  const [voiceError, setVoiceError] = useState('');
+  const audioRecorder = useAudioRecorder(RecordingPresets.HIGH_QUALITY);
+  const recorderState = useAudioRecorderState(audioRecorder);
   const handledRecipientCheck = useRef(0);
   const busy = useRef(false);
+  const voiceLock = useRef(false);
   const scroll = useRef<ComponentRef<typeof ScrollView>>(null);
   const shouldScroll = useRef(false);
   const composer = useRef<ComponentRef<typeof TextInput>>(null);
@@ -1263,10 +1338,50 @@ function PaymentChatSession({ visible, onClose, onOpenDocument, clientId, recipi
 
   function sendInput() {
     const message = input.trim();
-    if (!message || busy.current) return;
+    if (!message || busy.current || recorderState.isRecording || voiceBusy) return;
+    setVoiceError('');
     setInput('');
     const asksWhy = /^почему(?: ты так реши(?:л|ла))?[.!?]*$/i.test(message);
     void send({ message, trace: asksWhy ? undefined : awaiting, draft: activeDraft });
+  }
+
+  async function toggleVoiceInput() {
+    if (voiceLock.current || busy.current) return;
+    voiceLock.current = true;
+    setVoiceError('');
+    try {
+      if (recorderState.isRecording) {
+        setVoiceBusy(true);
+        await audioRecorder.stop();
+        const uri = audioRecorder.uri;
+        if (!uri) {
+          setVoiceError('Не удалось получить аудиозапись. Повторите попытку.');
+          return;
+        }
+        const transcript = await transcribeSpeech(uri);
+        const text = transcript.text.trim();
+        if (!text) {
+          setVoiceError('Речь не распознана. Повторите фразу ближе к микрофону.');
+          return;
+        }
+        setInput((current) => (current.trim() ? `${current.trim()} ${text}` : text));
+        composer.current?.focus();
+      } else {
+        const permission = await AudioModule.requestRecordingPermissionsAsync();
+        if (!permission.granted) {
+          setVoiceError('Нет доступа к микрофону. Разрешите доступ в настройках браузера или устройства.');
+          return;
+        }
+        await setAudioModeAsync({ playsInSilentMode: true, allowsRecording: true });
+        await audioRecorder.prepareToRecordAsync();
+        audioRecorder.record();
+      }
+    } catch (error) {
+      setVoiceError(errorMessage(error));
+    } finally {
+      setVoiceBusy(false);
+      voiceLock.current = false;
+    }
   }
 
   function openDocument(id: number) {
@@ -1447,6 +1562,17 @@ function PaymentChatSession({ visible, onClose, onOpenDocument, clientId, recipi
               </View>
             )}
             {activeDraft && <Text style={s.small}>Открытая карточка · {activeDraft.payment.recipient_name}</Text>}
+            {recorderState.isRecording && (
+              <Text style={s.voiceStatus} accessibilityLiveRegion="polite">
+                Идёт запись голоса… Нажмите квадрат стоп по завершении
+              </Text>
+            )}
+            {!recorderState.isRecording && voiceBusy && (
+              <Text style={s.voiceStatus} accessibilityLiveRegion="polite">
+                Распознаю речь через Whisper…
+              </Text>
+            )}
+            {!!voiceError && <Text style={s.errorText} accessibilityRole="alert">{voiceError}</Text>}
             <View style={s.composer}>
               <TextInput
                 ref={composer}
@@ -1463,10 +1589,35 @@ function PaymentChatSession({ visible, onClose, onOpenDocument, clientId, recipi
                 autoComplete="off"
               />
               <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={recorderState.isRecording ? 'Остановить запись голоса' : 'Голосовой ввод'}
+                accessibilityState={{ disabled: voiceBusy || Boolean(pendingLabel), busy: voiceBusy }}
+                onPress={() => { void toggleVoiceInput(); }}
+                disabled={voiceBusy || Boolean(pendingLabel)}
+                style={({ pressed }) => [
+                  s.voiceButton,
+                  recorderState.isRecording && s.voiceButtonActive,
+                  pressed && s.pressed,
+                  (voiceBusy || Boolean(pendingLabel)) && s.disabled,
+                ]}
+              >
+                {voiceBusy ? (
+                  <ActivityIndicator size="small" color="#21a038" accessible={false} />
+                ) : recorderState.isRecording ? (
+                  <View style={s.stopSquare} accessible={false} />
+                ) : (
+                  <SvgIcons.SberMicIcon width={22} height={22} accessible={false} />
+                )}
+              </Pressable>
+              <Pressable
                 accessibilityRole="button" accessibilityLabel="Отправить сообщение"
-                accessibilityState={{ disabled: !input.trim() || Boolean(pendingLabel) }}
-                onPress={sendInput} disabled={!input.trim() || Boolean(pendingLabel)}
-                style={({ pressed }) => [s.send, pressed && s.pressed, (!input.trim() || pendingLabel) && s.sendDisabled]}
+                accessibilityState={{ disabled: !input.trim() || Boolean(pendingLabel) || recorderState.isRecording || voiceBusy }}
+                onPress={sendInput} disabled={!input.trim() || Boolean(pendingLabel) || recorderState.isRecording || voiceBusy}
+                style={({ pressed }) => [
+                  s.send,
+                  pressed && s.pressed,
+                  (!input.trim() || pendingLabel || recorderState.isRecording || voiceBusy) && s.sendDisabled,
+                ]}
               >
                 <Ionicons name="arrow-up" size={23} color={C.white} accessible={false} />
               </Pressable>
@@ -1603,6 +1754,17 @@ const s = StyleSheet.create({
     flexDirection: 'row', backgroundColor: colors.paper, alignItems: 'center',
   },
   input: { flex: 1, minHeight: 42, paddingHorizontal: 8, color: colors.ink, fontSize: 16, fontFamily: Fonts.textRegular },
+  voiceStatus: { fontFamily: Fonts.textMedium, color: '#1b8a32', fontSize: 12, lineHeight: 17 },
+  voiceButton: {
+    width: 43, height: 43, borderRadius: 10, backgroundColor: '#eaf7ef',
+    borderWidth: 1, borderColor: '#bfe6cd', alignItems: 'center', justifyContent: 'center',
+  },
+  voiceButtonActive: {
+    backgroundColor: '#c92a42', borderColor: '#c92a42',
+  },
+  stopSquare: {
+    width: 15, height: 15, borderRadius: 3, backgroundColor: C.white,
+  },
   send: { width: 43, height: 43, borderRadius: 10, backgroundColor: colors.teal, alignItems: 'center', justifyContent: 'center' },
   sendDisabled: { backgroundColor: '#687e86' },
 });

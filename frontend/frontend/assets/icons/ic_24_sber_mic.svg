@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none">
+  <defs>
+    <linearGradient id="sber_mic_grad" x1="3" y1="20" x2="21" y2="4" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#088cd7" />
+      <stop offset="0.45" stop-color="#21a038" />
+      <stop offset="0.82" stop-color="#add034" />
+      <stop offset="1" stop-color="#f2e913" />
+    </linearGradient>
+  </defs>
+  <path d="M16.95 4.82A9 9 0 0 0 3 12c0 3.74 2.28 6.95 5.53 8.31" stroke="url(#sber_mic_grad)" stroke-width="2.1" stroke-linecap="round" />
+  <path d="M19.86 7.5A9 9 0 0 1 12 21a9 9 0 0 1-1.35-.1" stroke="url(#sber_mic_grad)" stroke-width="2.1" stroke-linecap="round" />
+  <rect x="9.5" y="5.5" width="5" height="8.5" rx="2.5" fill="#21a038" />
+  <path d="M7.5 11.2a4.5 4.5 0 0 0 9 0" stroke="#075e65" stroke-width="1.8" stroke-linecap="round" />
+  <path d="M12 15.8v2.5" stroke="#075e65" stroke-width="1.8" stroke-linecap="round" />
+</svg>

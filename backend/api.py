@@ -14,14 +14,14 @@ from time import time
 from typing import Annotated, Literal
 from uuid import UUID, uuid4
 
-from fastapi import FastAPI, HTTPException, Query, Request, Response
+from fastapi import FastAPI, File, HTTPException, Query, Request, Response, UploadFile
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from . import bank, bank_gateway, chat, payments
+from . import bank, bank_gateway, chat, payments, speech
 from .storage import connection, encode, initialize
 
 COOKIE = "vadarod_demo"
@@ -224,6 +224,9 @@ def create_app(path: Path | None = None, *, settle_delay=2.0):
     model_url = f"{model_base}/chat/completions" if model_base else os.environ.get("VADAROD_MODEL_URL")
     model_name = os.environ.get("OPENAI_MODEL") or "qwen3:4b"
     model_key = os.environ.get("OPENAI_API_KEY") or None
+    whisper_base = os.environ.get("WHISPER_BASE_URL", "").rstrip("/")
+    whisper_language = os.environ.get("WHISPER_LANGUAGE", "ru").strip() or "ru"
+    context_turns_limit = max(5, int(os.environ.get("CHAT_CONTEXT_TURNS", "40") or "40"))
     bank_token = os.environ.get("VADAROD_INTERNAL_BANK_TOKEN")
     demo_decline = os.environ.get("VADAROD_DEMO_DECLINE") == "1"
     otp_secret = secrets.token_bytes(32)
@@ -373,8 +376,64 @@ def create_app(path: Path | None = None, *, settle_delay=2.0):
             db.execute("SELECT COUNT(*) FROM demo_sessions").fetchone()
         return {"status": "ok", "simulation": True}
 
+    def session_chat_history(db, session, client_id, *, limit=context_turns_limit):
+        rows = db.execute(
+            """SELECT turn_number, trace_id, created_at, intent, state, user_message, assistant_message, snapshot
+               FROM chat_history WHERE session=? AND client_id=?
+               ORDER BY turn_number DESC, id DESC LIMIT ?""",
+            (session, client_id, limit),
+        ).fetchall()
+        return [
+            {
+                "turn_number": row["turn_number"],
+                "trace_id": row["trace_id"],
+                "created_at": row["created_at"],
+                "intent": row["intent"],
+                "state": row["state"],
+                "user_message": row["user_message"],
+                "assistant_message": row["assistant_message"],
+                "snapshot": json.loads(row["snapshot"]),
+            }
+            for row in reversed(rows)
+        ]
+
+    def record_chat_turn(db, session, client_id, trace_id, intent, user_message, result,
+                         context_value=None, draft=None):
+        if result.get("state") in {"no_trace", "confirmation_required"}:
+            return
+        snap = chat.build_history_snapshot(user_message, intent, result, context_value=context_value, draft=draft)
+        existing = db.execute(
+            "SELECT id, user_message FROM chat_history WHERE session=? AND client_id=? AND trace_id=? ORDER BY id DESC LIMIT 1",
+            (session, client_id, trace_id),
+        ).fetchone()
+        if existing is not None:
+            merged_user = existing["user_message"]
+            if user_message and user_message.strip() and user_message.strip() not in merged_user:
+                merged_user = f"{merged_user}; {user_message.strip()}"
+            db.execute(
+                """UPDATE chat_history SET intent=?, state=?, user_message=?, assistant_message=?, snapshot=?
+                   WHERE id=?""",
+                (snap.get("intent"), result["state"], merged_user, result["message"], encode(snap), existing["id"]),
+            )
+            return
+        next_turn = (db.execute(
+            "SELECT COALESCE(MAX(turn_number), 0) FROM chat_history WHERE session=? AND client_id=?",
+            (session, client_id),
+        ).fetchone()[0] or 0) + 1
+        db.execute(
+            """INSERT INTO chat_history(
+                   session, client_id, trace_id, turn_number, created_at,
+                   intent, state, user_message, assistant_message, snapshot
+               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                session, client_id, trace_id, next_turn, time(),
+                snap.get("intent"), result["state"], (user_message or snap.get("query") or "").strip(),
+                result["message"], encode(snap),
+            ),
+        )
+
     def run_chat(db, session, client, *, message="", account=None, trace_id=None, version=None, choice=None,
-                 intent=None, forecast_action=None):
+                 intent=None, forecast_action=None, reasoning_plan=None):
         if intent == "payment_status":
             if trace_id is not None:
                 trace_row(db, session, trace_id)
@@ -412,14 +471,21 @@ def create_app(path: Path | None = None, *, settle_delay=2.0):
         step = previous["version"] + 1 if previous else 1
         try:
             with bank_gateway.use_gateway(gateway):
-                result = chat.handle_chat(
-                    db, client, message, account=account, context=context, choice=choice,
-                    intent=intent, forecast_action=forecast_action,
-                    forecast_events={
-                        row["account"]: json.loads(row["events"])
-                        for row in db.execute("SELECT account, events FROM forecast_plans WHERE session=?", (session,))
-                    },
-                )
+                session_plans = {
+                    row["account"]: json.loads(row["events"])
+                    for row in db.execute("SELECT account, events FROM forecast_plans WHERE session=?", (session,))
+                }
+                if reasoning_plan is not None:
+                    result = chat.execute_context_turn(
+                        db, client, message, reasoning_plan,
+                        account=account, forecast_events=session_plans,
+                    )
+                else:
+                    result = chat.handle_chat(
+                        db, client, message, account=account, context=context, choice=choice,
+                        intent=intent, forecast_action=forecast_action,
+                        forecast_events=session_plans,
+                    )
         except bank.BankError as exc:
             result = {"state": "bank_error", "message": "Банк не смог ответить. Повторите запрос или уточните счёт",
                       "data": {}, "actions": [], "facts": [{"status": exc.status, "code": exc.code}]}
@@ -458,6 +524,7 @@ def create_app(path: Path | None = None, *, settle_delay=2.0):
                 elif event == "bank.result" and "request_id" not in details:
                     details["request_id"] = bank_requests.get(fact["operation"])
                 payments.audit(db, current_id, event, step, **details)
+        draft = None
         if snapshot is not None:
             draft_id = str(uuid4())
             db.execute(
@@ -468,6 +535,11 @@ def create_app(path: Path | None = None, *, settle_delay=2.0):
             payments.audit(db, current_id, "preview.ready", draft_id=draft_id)
             draft = payments.public_draft(db, payments.get_draft(db, session, draft_id))
             result.setdefault("data", {})["draft"] = draft
+        record_chat_turn(
+            db, session, client, current_id,
+            (context_value or {}).get("intent") or intent,
+            message, result, context_value=context_value, draft=draft,
+        )
         return {
             **result, "trace_id": current_id, "version": step,
             "can_continue": context_value is not None and (
@@ -495,20 +567,43 @@ def create_app(path: Path | None = None, *, settle_delay=2.0):
                     "data": {"draft": draft}, "actions": [], "can_continue": False, "simulation": True,
                 }
         pending_intent = None
-        if body.client_id is not None or body.trace_id is not None:
-            with connection(path) as db:
-                session, client = session_for(db, request)
-                if body.client_id is not None and client != body.client_id:
+        session_history = []
+        with connection(path) as db:
+            token_hash = cookie_hash(request)
+            existing_session = db.execute(
+                "SELECT token_hash, client_id FROM demo_sessions WHERE token_hash=? AND expires_at>?",
+                (token_hash, time()),
+            ).fetchone()
+            if existing_session is None and (body.client_id is not None or body.trace_id is not None):
+                raise HTTPException(401, "Откройте сессию чата")
+            if existing_session is not None:
+                if body.client_id is not None and existing_session["client_id"] != body.client_id:
                     raise HTTPException(409, "Демо-профиль изменился. Обновите страницу")
                 if body.trace_id is not None:
-                    previous = trace_row(db, session, body.trace_id)
+                    previous = trace_row(db, existing_session["token_hash"], body.trace_id)
                     if previous["version"] == body.version and previous["expires_at"] > time() and previous["context"]:
                         pending_intent = json.loads(previous["context"])["intent"]
+                session_history = session_chat_history(db, existing_session["token_hash"], existing_session["client_id"])
         intent = chat.classify_message(
-            model_url, body.message, pending_intent=pending_intent, model_name=model_name, model_key=model_key,
+            model_url, body.message, pending_intent=pending_intent,
+            **({"history": session_history} if session_history else {}),
+            model_name=model_name, model_key=model_key,
         )
         if intent is None and chat.is_explanation_request(body.message):
             intent = "explain"
+        continuing_trace = body.trace_id is not None and (
+            intent in {"continue", "explain", "payment_status"}
+            or chat.is_context_reply(body.message, pending_intent)
+        )
+        reasoning_plan = None
+        if intent is not None and session_history and not continuing_trace and (
+            intent in {"context_recall", "context_modify"}
+            or chat.is_explicit_context_reference(body.message, intent)
+        ):
+            reasoning_plan = chat.reason_over_context(
+                model_url, body.message, session_history,
+                intent_hint=intent, model_name=model_name, model_key=model_key,
+            )
         with connection(path, write=True) as db:
             session, client = session_for(db, request, response if body.client_id is None else None)
             if body.client_id is not None and client != body.client_id:
@@ -524,12 +619,27 @@ def create_app(path: Path | None = None, *, settle_delay=2.0):
                 )
                 payments.audit(db, trace_id, "chat.result", summary=message)
             else:
-                continuing = intent in {"continue", "explain", "payment_status"} or chat.is_context_reply(
-                    body.message, pending_intent,
-                )
                 return run_chat(db, session, client, message=body.message, account=body.account,
-                                trace_id=body.trace_id if continuing else None, version=body.version, intent=intent)
+                                trace_id=body.trace_id if continuing_trace else None,
+                                version=body.version, intent=intent, reasoning_plan=reasoning_plan)
         raise HTTPException(503, message)
+
+    @app.post("/api/speech/transcribe")
+    async def transcribe_speech(request: Request, file: UploadFile = File(...)):
+        with connection(path) as db:
+            session_for(db, request)
+        payload = await file.read()
+        try:
+            return await asyncio.to_thread(
+                speech.transcribe_audio,
+                whisper_base,
+                payload,
+                filename=file.filename,
+                content_type=file.content_type,
+                language=whisper_language,
+            )
+        except speech.SpeechUnavailableError as exc:
+            raise HTTPException(exc.status, exc.detail) from exc
 
     @app.post("/api/chat/choices")
     def post_choice(body: ChoiceInput, request: Request):

@@ -61,6 +61,7 @@ import UserIcon from '../../assets/icons/ic_24_user.svg';
 import MagazineIcon from '../../assets/icons/ic_24_magazine.svg';
 import ContactsIcon from '../../assets/icons/ic_24_contacts.svg';
 import AiStarsIcon from '../../assets/icons/ic_24_ai_stars.svg';
+import SberMicIcon from '../../assets/icons/ic_24_sber_mic.svg';
 
 export const SvgIcons = {
   LogoSberColor,
@@ -116,6 +117,7 @@ export const SvgIcons = {
   MagazineIcon,
   ContactsIcon,
   AiStarsIcon,
+  SberMicIcon,
 };
 
 export const Images = {

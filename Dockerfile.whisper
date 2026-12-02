@@ -1,0 +1,18 @@
+# syntax=docker/dockerfile:1
+
+FROM python:3.12-slim
+
+ENV PYTHONUNBUFFERED=1
+
+RUN pip install --no-cache-dir \
+    fastapi==0.115.12 \
+    faster-whisper==1.1.1 \
+    python-multipart==0.0.20 \
+    uvicorn==0.34.0
+
+WORKDIR /app
+COPY docker/whisper_server.py ./whisper_server.py
+
+EXPOSE 9000
+
+CMD ["uvicorn", "whisper_server:create_whisper_app", "--factory", "--host", "0.0.0.0", "--port", "9000", "--no-access-log"]
