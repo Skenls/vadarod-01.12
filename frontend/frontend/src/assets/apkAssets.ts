@@ -123,6 +123,7 @@ export const SvgIcons = {
 export const Images = {
   appLauncher: require('../../assets/images/ic_sbbol_launcher.webp'),
   appLogo: require('../../assets/images/icon_sbbol_logo.webp'),
+  sberGradient: require('../../assets/images/ic_24_sber_gradient.png'),
   bannerCredits: require('../../assets/images/banner_img_credits.png'),
   bannerServicePackage: require('../../assets/images/banner_img_service_package.png'),
   bannerDeposits: require('../../assets/images/banner_img_depisits.png'),

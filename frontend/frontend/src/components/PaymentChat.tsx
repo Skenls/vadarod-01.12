@@ -1,6 +1,7 @@
 import { useEffect, useId, useRef, useState, type ComponentRef, type ReactNode } from 'react';
 import {
   ActivityIndicator,
+  Image,
   KeyboardAvoidingView,
   Modal,
   Platform,
@@ -15,7 +16,7 @@ import { Ionicons } from '@expo/vector-icons';
 import { AudioModule, RecordingPresets, setAudioModeAsync, useAudioRecorder, useAudioRecorderState } from 'expo-audio';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { DemoApiError, demoRequest, getDemoDocument, transcribeSpeech } from '../api/demo';
-import { SvgIcons } from '../assets/apkAssets';
+import { Images, SvgIcons } from '../assets/apkAssets';
 import { C } from '../styles';
 import { Fonts } from '../theme/fonts';
 
@@ -1266,7 +1267,6 @@ function PaymentChatSession({ visible, onClose, onOpenDocument, clientId, recipi
   const [pendingLabel, setPendingLabel] = useState('');
   const [failure, setFailure] = useState<{ message: string; command?: ChatCommand }>();
   const [lastCommand, setLastCommand] = useState<ChatCommand>();
-  const [choicesExpanded, setChoicesExpanded] = useState(false);
   const [termsExpanded, setTermsExpanded] = useState(false);
   const [voiceBusy, setVoiceBusy] = useState(false);
   const [voiceError, setVoiceError] = useState('');
@@ -1418,7 +1418,7 @@ function PaymentChatSession({ visible, onClose, onOpenDocument, clientId, recipi
     <Modal visible={visible} animationType="slide" onRequestClose={onClose}>
       <View style={s.root}>
         <KeyboardAvoidingView style={s.frame} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
-          <View style={[s.header, { paddingTop: Math.max(insets.top, 12) }]}>
+          <View style={[s.header, { paddingTop: Platform.OS === 'android' ? 0 : insets.top }]}>
             <Pressable
               accessibilityRole="button"
               accessibilityLabel="Закрыть чат"
@@ -1427,13 +1427,9 @@ function PaymentChatSession({ visible, onClose, onOpenDocument, clientId, recipi
             >
               <Ionicons name="arrow-back" size={22} color={colors.ink} accessible={false} />
             </Pressable>
-            <View style={s.flex}>
-              <Text style={s.headerTitle} accessibilityRole="header">Платёжный ассистент</Text>
-            </View>
-            <View style={s.simulation}>
-              <View style={s.statusDot} />
-              <Text style={s.simulationText}>Симуляция</Text>
-            </View>
+            <Text style={[s.flex, s.headerTitle]} accessibilityRole="header" numberOfLines={1} adjustsFontSizeToFit>
+              Платёжный ассистент
+            </Text>
           </View>
           <ScrollView
             ref={scroll}
@@ -1449,7 +1445,7 @@ function PaymentChatSession({ visible, onClose, onOpenDocument, clientId, recipi
           >
             {home && (
               <View style={s.hero}>
-                <View style={s.heroIcon}><SvgIcons.AiStarsIcon width={26} height={26} accessible={false} /></View>
+                <Image source={Images.sberGradient} style={s.heroLogo} accessible={false} />
                 <Text accessibilityRole="header" style={s.heroTitle}>Платёж с проверкой</Text>
                 <Text style={s.heroCopy}>Найдите платёж, сверьте реквизиты или узнайте, сколько останется на счёте после оплаты.</Text>
               </View>
@@ -1468,7 +1464,7 @@ function PaymentChatSession({ visible, onClose, onOpenDocument, clientId, recipi
                 />
               </View>
             ))}
-            {(home || choicesExpanded) && (
+            {home && (
               <View style={s.starters}>
                 {suggested.map((item) => (
                   <Pressable
@@ -1477,7 +1473,7 @@ function PaymentChatSession({ visible, onClose, onOpenDocument, clientId, recipi
                     disabled={Boolean(pendingLabel)}
                     accessibilityState={{ disabled: Boolean(pendingLabel) }}
                     style={({ pressed }) => [s.starter, pressed && s.pressed, Boolean(pendingLabel) && s.disabled]}
-                    onPress={() => { setChoicesExpanded(false); void send(item.command); }}
+                    onPress={() => { void send(item.command); }}
                   >
                     <View style={s.starterIcon}><Ionicons name={item.icon} size={19} color={colors.teal} accessible={false} /></View>
                     <View style={s.flex}>
@@ -1542,23 +1538,11 @@ function PaymentChatSession({ visible, onClose, onOpenDocument, clientId, recipi
             )}
           </ScrollView>
           <View style={[s.composerArea, { paddingBottom: Math.max(insets.bottom, 14) }]}>
-            {(awaiting || !home) && (
+            {awaiting && (
               <View style={s.composerTools}>
-                {!home && (
-                  <Action label={choicesExpanded ? 'Скрыть быстрые запросы' : 'Быстрые запросы'}
-                    icon={choicesExpanded ? 'chevron-up' : 'flash-outline'} expanded={choicesExpanded}
-                    onPress={() => {
-                      shouldScroll.current = false;
-                      setChoicesExpanded(!choicesExpanded);
-                      if (!choicesExpanded) scroll.current?.scrollTo({ y: 0, animated: true });
-                    }}
-                  />
-                )}
-                {awaiting && (
-                  <Action label="Начать новый запрос" icon="add-outline" disabled={Boolean(pendingLabel)}
-                    onPress={() => { setAwaiting(undefined); setInput(''); composer.current?.focus(); }}
-                  />
-                )}
+                <Action label="Начать новый запрос" icon="add-outline" disabled={Boolean(pendingLabel)}
+                  onPress={() => { setAwaiting(undefined); setInput(''); composer.current?.focus(); }}
+                />
               </View>
             )}
             {activeDraft && <Text style={s.small}>Открытая карточка · {activeDraft.payment.recipient_name}</Text>}
@@ -1657,25 +1641,16 @@ const s = StyleSheet.create({
   },
   flex: { flex: 1, minWidth: 0 },
   header: {
-    minHeight: 65, paddingBottom: 12, paddingHorizontal: 15, backgroundColor: colors.surface,
+    paddingBottom: 4, paddingHorizontal: 15, backgroundColor: colors.surface,
     borderBottomColor: colors.line, borderBottomWidth: 1, flexDirection: 'row', alignItems: 'center', gap: 10,
   },
   close: {
     width: 44, height: 44, borderRadius: 13, backgroundColor: colors.paper, alignItems: 'center', justifyContent: 'center',
   },
   headerTitle: { fontFamily: Fonts.displaySemiBold, fontSize: 19, lineHeight: 23, color: colors.ink },
-  simulation: {
-    flexDirection: 'row', alignItems: 'center', gap: 6, backgroundColor: colors.mint,
-    paddingHorizontal: 10, paddingVertical: 6, borderRadius: 20,
-  },
-  statusDot: { height: 6, width: 6, borderRadius: 3, backgroundColor: colors.teal },
-  simulationText: { fontFamily: Fonts.textSemiBold, fontSize: 11, color: colors.teal },
-  thread: { padding: 18, paddingBottom: 24, gap: 17 },
-  hero: { paddingTop: 16, paddingBottom: 4, gap: 10 },
-  heroIcon: {
-    width: 48, height: 48, borderRadius: 15, borderColor: colors.mintStrong, borderWidth: 1, backgroundColor: colors.mint,
-    alignItems: 'center', justifyContent: 'center', marginBottom: 4,
-  },
+  thread: { paddingHorizontal: 18, paddingTop: 8, paddingBottom: 24, gap: 17 },
+  hero: { gap: 8 },
+  heroLogo: { width: 36, height: 36 },
   heroTitle: { fontFamily: Fonts.displayBold, color: colors.ink, fontSize: 31, lineHeight: 35, letterSpacing: -0.5 },
   heroCopy: { fontFamily: Fonts.textRegular, color: colors.muted, fontSize: 14, lineHeight: 21, maxWidth: 400 },
   starters: { gap: 8 },
