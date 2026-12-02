@@ -233,12 +233,27 @@ def _normalize(text):
     return " ".join(re.findall(r"\w+", text.casefold().replace("ё", "е")))
 
 
+def _word_stem(word):
+    if len(word) < 4 or word.isdigit():
+        return word
+    stripped = re.sub(r"(?:ой|ей|ою|ею|ом|ем|ах|ях|ам|ям|ами|ями|[аеиоуыяю])$", "", word)
+    return stripped if len(stripped) >= 3 else word
+
+
 def _matches(query, record):
     name = _normalize(record.get("name") or "")
-    text = f" {_normalize(query)} "
+    words = _normalize(query).split()
+    text = f" {' '.join(words)} "
     registered_name = re.sub(LEGAL_FORM, "", name).strip()
     candidates = (name, registered_name, str(record.get("unp") or ""))
-    return any(len(term) >= 3 and f" {term} " in text for term in candidates)
+    if any(len(term) >= 3 and f" {term} " in text for term in candidates):
+        return True
+    target_words = [_word_stem(word) for word in registered_name.split() if word]
+    if not target_words or all(len(word) < 3 for word in target_words):
+        return False
+    query_stems = [_word_stem(word) for word in words]
+    size = len(target_words)
+    return any(query_stems[i:i + size] == target_words for i in range(len(query_stems) - size + 1))
 
 
 def _decode(document, today):
@@ -619,7 +634,7 @@ def handle_chat(conn, client_id, message, *, account=None, context=None, choice=
                 )
             recipient = matched[0]
             amount = source["amount_cents"] if amount is None else amount
-            purpose = source["purpose"]
+            purpose = purpose or source["purpose"]
         elif intent == "saved_recipient":
             step = "counterparties"
             records = _bank_call(facts, step, conn, client_id)

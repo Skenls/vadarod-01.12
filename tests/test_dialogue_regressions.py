@@ -72,6 +72,25 @@ class DialogueRegressions(TestCase):
         future = self.message(f"Повтори платёж {self.unp} на 12.12.2026", "history")
         self.assertNotIn("draft", future)
 
+    def test_repeat_allows_explicit_purpose_override(self):
+        result = self.message(
+            "Повтори последний платёж ООО Бета, но на 1000 рублей, назначение: оплата за услуги",
+            "history",
+        )
+        self.assertEqual(result["state"], "preview")
+        self.assertEqual(result["draft"]["amount_cents"], 100_000)
+        self.assertEqual(result["draft"]["purpose"], "оплата за услуги")
+
+    def test_repeat_matches_declined_recipient_and_source_date(self):
+        matched = self.message("Повтори платёж Альфе за 12.11.2026", "history")
+        self.assertEqual(matched["state"], "preview")
+        self.assertEqual(matched["draft"]["source_document_id"], 20095193)
+        empty = self.message("Повтори платёж Альфе за 01.12.2026", "history")
+        self.assertEqual(empty["state"], "not_found")
+        refined = self.message("за ноябрь 2026", "continue", empty)
+        self.assertEqual(refined["state"], "preview")
+        self.assertEqual(refined["draft"]["source_document_id"], 20095193)
+
     def test_search_period_without_counterparty(self):
         result = self.message("Найди платёж за ноябрь", "find_transactions")
         self.assertNotEqual(result["state"], "not_found")
