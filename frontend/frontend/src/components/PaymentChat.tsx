@@ -161,7 +161,7 @@ type AuditEntry = Calculation & Pick<Forecast, 'today' | 'payment_day' | 'horizo
   account?: string;
   observed_at?: string;
   historical_account?: string;
-  directory?: { recipient_id: number; account: string }[];
+  directory?: { recipient_id: string | number; account: string }[];
   model?: string;
 };
 type Explanation = { trace_id: string; summary?: string; facts: AuditEntry[]; events: AuditEntry[]; payment_status?: PaymentStatus };
@@ -172,7 +172,7 @@ type ChatData = Calculation & Forecast & Partial<Explanation> & {
   transactions?: Transaction[];
   source_document_id?: number;
   historical_account?: string;
-  directory?: { recipient_id: number; account: string }[];
+  directory?: { recipient_id: string | number; account: string }[];
   bic_comparison?: string;
   draft?: Draft;
   recipient?: { name: string; unp: string; account: string; bic: string; bank: string | null };

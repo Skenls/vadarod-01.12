@@ -71,9 +71,12 @@ def is_explanation_request(message):
 def is_context_reply(message, pending_intent):
     query = message.strip().casefold()
     return bool(
-        pending_intent == "check_recipient" and re.fullmatch(r"(?:унп\s*[:=]?\s*)?[0-9]{9}[.!]?", query)
+        pending_intent == "check_recipient" and re.fullmatch(
+            rf"(?:(?:унп\s*[:=]?\s*)?[0-9]{{9}}[.!]?|(?:для\s+)?(?:{LEGAL_FORM})\s+[^?!.]+)", query,
+        )
         or pending_intent in {"history", "saved_recipient"} and re.fullmatch(
-            rf"(?:{AMOUNT_REPLY}|{PURPOSE_FIELD}|(?:унп\s*[:=]?\s*)?[0-9]{{9}}[.!]?)", query,
+            rf"(?:{AMOUNT_REPLY}|{PURPOSE_FIELD}|(?:унп\s*[:=]?\s*)?[0-9]{{9}}[.!]?"
+            rf"|для\s+[^?!]+|(?:для\s+)?(?:{LEGAL_FORM})\s+[^?!]+)", query,
         )
         or pending_intent in {"find_transactions", "history"} and re.fullmatch(
             rf"(?:за\s+(?:{DATE}|{MONTH}(?:\s+\d{{4}})?|(?:этот|текущий) месяц|(?:последнюю )?неделю)"
@@ -546,7 +549,7 @@ def handle_chat(conn, client_id, message, *, account=None, context=None, choice=
         if intent in {"history", "find_transactions"}:
             recipient_query = context.get("search_recipient_query", command)
             all_recipients = intent == "find_transactions" and bool(re.fullmatch(
-                r"найди(?:те)? (?:последний )?(?:исполненный )?плат[её]ж[.!]?",
+                r"(?:найди(?:те)?|покажи(?:те)?)\s+(?:все\s+|последни[йе]\s+)?(?:исполненны[йе]\s+)?плат(?:[её]ж|ежи)[.!]?",
                 _history_filter_command(recipient_query).strip().rstrip(" ;,."),
             ))
             candidates = [

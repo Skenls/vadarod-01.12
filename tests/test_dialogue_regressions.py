@@ -75,8 +75,48 @@ class DialogueRegressions(TestCase):
     def test_search_period_without_counterparty(self):
         result = self.message("Найди платёж за ноябрь", "find_transactions")
         self.assertNotEqual(result["state"], "not_found")
+        plural = self.message("Покажи все платежи за ноябрь", "find_transactions")
+        self.assertNotEqual(plural["state"], "not_found")
         latest = self.message("Найди последний платёж", "find_transactions")
         self.assertEqual(latest["state"], "transactions")
+
+    def test_client_without_accounts_explains_gap_without_error(self):
+        for intent, prompt in (
+            ("balance", "Сколько сейчас на счёте?"),
+            ("forecast", "Хватит ли до конца месяца?"),
+        ):
+            with self.subTest(intent=intent):
+                reply = chat.handle_chat(self.db, 2000000024, prompt, today=self.today, intent=intent)
+                self.assertEqual(reply["state"], "no_accounts")
+                self.assertNotIn("draft", reply)
+
+    def test_multi_account_counterparty_disambiguation_t5(self):
+        first = chat.handle_chat(
+            self.db, 2000000030, "Оплати 500 BYN для ООО АСТРА, назначение: Оплата",
+            today=self.today, intent="saved_recipient",
+        )
+        self.assertEqual(first["state"], "clarification")
+        options = first["data"]["options"]
+        self.assertEqual(len(options), 2)
+        second = chat.handle_chat(
+            self.db, 2000000030, "", today=self.today, context=first["context"], choice=options[0]["id"],
+        )
+        self.assertEqual(second["state"], "clarification")
+        self.assertEqual(len(second["data"]["options"]), 4)
+        funded_suffix = next(
+            row[0][-4:]
+            for row in self.db.execute(
+                "SELECT number FROM accounts WHERE client_id=2000000030 AND balance_cents IS NOT NULL"
+            )
+        )
+        account_choice = next(
+            item["id"] for item in second["data"]["options"] if item["label"].endswith(funded_suffix)
+        )
+        final = chat.handle_chat(
+            self.db, 2000000030, "", today=self.today, context=second["context"], choice=account_choice,
+        )
+        self.assertEqual(final["state"], "preview")
+        self.assertEqual(final["draft"]["recipient_id"], options[0]["id"])
 
 
 class DialogueHTTPRegressions(TestCase):
@@ -138,3 +178,21 @@ class DialogueHTTPRegressions(TestCase):
         fact = next(fact for fact in why["data"]["facts"] if fact.get("event") == "forecast.calculated")
         self.assertEqual(fact["after_cents"], 1_898_000)
         self.assertEqual(fact["calendar_status"], "unavailable")
+
+    def test_context_reply_preserves_amount_when_model_repeats_payment_intent(self):
+        first = self.post_chat("Переведи денег", "saved_recipient").json()
+        amount = self.post_chat("850 BYN", "unknown", trace_id=first["trace_id"], version=first["version"]).json()
+        self.assertEqual(amount["trace_id"], first["trace_id"])
+        completed = self.post_chat(
+            f"для {self.unp}, назначение: Оплата по договору", "saved_recipient",
+            trace_id=amount["trace_id"], version=amount["version"],
+        ).json()
+        self.assertEqual(completed["trace_id"], first["trace_id"])
+        self.assertEqual(completed["state"], "clarification")
+        choice = completed["data"]["options"][0]["id"]
+        preview = self.http.post("/api/chat/choices", json={
+            "trace_id": completed["trace_id"], "version": completed["version"], "choice": choice,
+        }).json()
+        self.assertEqual(preview["state"], "preview")
+        self.assertEqual(preview["data"]["draft"]["payment"]["amount_cents"], 85_000)
+        self.assertEqual(preview["data"]["draft"]["payment"]["purpose"], "Оплата по договору")
