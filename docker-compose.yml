@@ -2,7 +2,7 @@ services:
   llama:
     image: ghcr.io/ggml-org/llama.cpp:server
     ports:
-      - "11434:11434"
+      - "127.0.0.1:11434:11434"
     volumes:
       - ${HF_CACHE_DIR:-~/.cache/huggingface/hub}:/models:ro
     command:
@@ -43,7 +43,7 @@ services:
       OPENAI_MODEL: ${OPENAI_MODEL:-Qwen3.5-4B}
       ALLOWED_IP: ${DOCKER_ALLOWED_IP:-all}
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     volumes:
       - vadarod_var:/app/.var
     depends_on:
@@ -54,18 +54,11 @@ services:
     build:
       context: .
       dockerfile: Dockerfile.expo
-    env_file:
-      - path: .env
-        required: false
     environment:
-      EXPO_PUBLIC_API_URL: ${EXPO_PUBLIC_API_URL:-}
       EXPO_INTERNAL_API_URL: http://backend:8000
-      EXPO_NO_TELEMETRY: "1"
+      REACT_NATIVE_PACKAGER_HOSTNAME: ${EXPO_BIND_IP:-127.0.0.1}
     ports:
-      - "8081:8081"
-    volumes:
-      - ${EXPO_HOME_DIR:-~/.expo}:/root/.expo
-    stdin_open: true
+      - "${EXPO_BIND_IP:-127.0.0.1}:8081:8081"
     tty: true
     depends_on:
       - backend
