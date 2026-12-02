@@ -234,3 +234,129 @@ class ContextReasoningAndSpeechTests(TestCase):
 
         with self.assertRaises(speech.SpeechUnavailableError):
             speech.transcribe_audio("https://evil.example.com/v1", b"AUDIO")
+
+    def test_repeat_fourth_payment_from_list_and_active_draft_context(self):
+        llm_requests = []
+
+        class LLMHandler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                llm_requests.append(payload)
+                schema_name = payload["response_format"]["json_schema"]["name"]
+                user_msg = payload["messages"][-1]["content"].casefold()
+                if schema_name == "context_reasoning":
+                    content = json.dumps({
+                        "mode": "modify",
+                        "target_turns": [1],
+                        "operation": "history",
+                        "target_item_index": 4,
+                        "target_document_id": 20095194,
+                        "reasoning_steps": [
+                            "В первом сообщении показан список из 5 платежей.",
+                            "Четвёртый платёж в списке — документ №20095194 (ООО Бета).",
+                        ],
+                    })
+                elif schema_name == "chat_read":
+                    content = json.dumps({
+                        "answer": "Для одного платежа можно подготовить только одну карточку, но я могу посчитать оба списания.",
+                        "document_ids": [],
+                    })
+                elif "четвертый платеж" in user_msg:
+                    content = json.dumps({"intent": "history"})
+                elif "сколько денег" in user_msg:
+                    content = json.dumps({"intent": "forecast"})
+                else:
+                    content = json.dumps({"intent": "free"})
+                raw = json.dumps({"choices": [{"message": {"content": content}}]}).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def log_message(self, *_):
+                pass
+
+        port = self._start_http_mock(LLMHandler)
+        env = {"OPENAI_BASE_URL": f"http://127.0.0.1:{port}/v1", "OPENAI_MODEL": "Qwen3.5-4B"}
+        with patch.dict(os.environ, env, clear=False), TestClient(create_app(self.db_path)) as client:
+            self.assertEqual(client.post("/api/session", json={"client_id": 2000000020}).status_code, 200)
+            account = client.get("/api/accounts").json()["accounts"][0]["number"]
+
+            listed = client.post("/api/chat", json={"message": "Покажи мои последние транзакции"}).json()
+            self.assertEqual(listed["state"], "transactions")
+            self.assertEqual(len(listed["data"]["transactions"]), 5)
+            fourth_id = listed["data"]["transactions"][3]["document_id"]
+            self.assertEqual(fourth_id, 20095194)
+
+            repeated = client.post("/api/chat", json={"message": "Повтори четвертый платеж из списка."}).json()
+            self.assertEqual(repeated["state"], "preview", repeated)
+            draft = repeated["data"]["draft"]["payment"]
+            self.assertEqual(draft["source_document_id"], 20095194)
+            self.assertEqual(draft["amount_cents"], 340_000)
+
+            # Classifier and chat_read receive both numbered list history and open draft context.
+            forecast = client.post(
+                "/api/chat",
+                json={
+                    "message": "Сколько денег у меня останется, если я переведу на альфу 10 рублей?",
+                    "account": account,
+                    "draft_id": repeated["data"]["draft"]["id"],
+                    "draft_version": repeated["data"]["draft"]["version"],
+                },
+            ).json()
+            self.assertEqual(forecast["state"], "forecast", forecast)
+            self.assertEqual(forecast["data"]["amount_cents"], 1000)
+            self.assertEqual(forecast["data"]["after_cents"], forecast["data"]["balance_cents"] - 1000)
+
+            non_standard = client.post(
+                "/api/chat",
+                json={"message": "Сделай сразу два платежа: 100 на Альфу и 200 на Бету"},
+            ).json()
+            self.assertEqual(non_standard["state"], "assistant_answer")
+            self.assertIn("одну карточку", non_standard["message"])
+
+        classify_prompts = [
+            req["messages"][0]["content"] for req in llm_requests
+            if req["response_format"]["json_schema"]["name"] == "chat_intent"
+        ]
+        self.assertTrue(any("4) док №20095194" in prompt for prompt in classify_prompts))
+        self.assertTrue(any("Открытая карточка платежа в интерфейсе" in prompt for prompt in classify_prompts))
+
+    def test_llm_resolves_non_standard_repeat_by_purpose_without_template_error(self):
+        class LLMHandler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                schema_name = payload["response_format"]["json_schema"]["name"]
+                if schema_name == "resolve_history_doc":
+                    content = json.dumps({"document_id": 20095197, "amount_byn": None, "purpose": None})
+                else:
+                    content = json.dumps({"intent": "history"})
+                raw = json.dumps({"choices": [{"message": {"content": content}}]}).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def log_message(self, *_):
+                pass
+
+        port = self._start_http_mock(LLMHandler)
+        env = {"OPENAI_BASE_URL": f"http://127.0.0.1:{port}/v1", "OPENAI_MODEL": "Qwen3.5-4B"}
+        with patch.dict(os.environ, env, clear=False), TestClient(create_app(self.db_path)) as client:
+            self.assertEqual(client.post("/api/session", json={"client_id": 2000000020}).status_code, 200)
+            reply = client.post("/api/chat", json={"message": "Повтори платеж за оборудование"}).json()
+            self.assertEqual(reply["state"], "recipient_conflict", reply)
+            self.assertEqual(reply["data"]["source_document_id"], 20095197)
+
+    def test_natural_colloquial_transfer_commands_prepare_preview(self):
+        with TestClient(create_app(self.db_path)) as client:
+            self.assertEqual(client.post("/api/session", json={"client_id": 2000000020}).status_code, 200)
+            account = client.get("/api/accounts").json()["accounts"][0]["number"]
+            with patch("backend.chat.classify_message", return_value="saved_recipient"):
+                reply = client.post(
+                    "/api/chat",
+                    json={"message": "Сделай перевод Бете 100р за аренду офиса", "account": account},
+                ).json()
+            self.assertEqual(reply["state"], "preview", reply)
+            self.assertEqual(reply["data"]["draft"]["payment"]["amount_cents"], 10_000)
+            self.assertEqual(reply["data"]["draft"]["payment"]["purpose"], "за аренду офиса")

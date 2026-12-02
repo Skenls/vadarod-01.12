@@ -405,11 +405,39 @@ def create_app(path: Path | None = None, *, settle_delay=2.0):
             for row in reversed(rows)
         ]
 
+    def active_session_draft(db, session, client_id, draft_id=None):
+        if draft_id is not None:
+            row = db.execute(
+                "SELECT * FROM payment_drafts WHERE id=? AND session=? AND client_id=?",
+                (str(draft_id), session, client_id),
+            ).fetchone()
+        else:
+            row = db.execute(
+                """SELECT * FROM payment_drafts WHERE session=? AND client_id=?
+                   AND stage IN ('awaiting_confirmation', 'awaiting_code') AND expires_at>?
+                   ORDER BY rowid DESC LIMIT 1""",
+                (session, client_id, time()),
+            ).fetchone()
+        if row is None:
+            return None
+        stage = payments.draft_stage(row)
+        if stage not in payments.PENDING:
+            return None
+        return {
+            "id": row["id"],
+            "trace_id": row["trace_id"],
+            "stage": stage,
+            "payment": json.loads(row["snapshot"]),
+        }
+
     def record_chat_turn(db, session, client_id, trace_id, intent, user_message, result,
-                         context_value=None, draft=None):
+                         context_value=None, draft=None, history_documents=None):
         if result.get("state") in {"no_trace", "confirmation_required"}:
             return
-        snap = chat.build_history_snapshot(user_message, intent, result, context_value=context_value, draft=draft)
+        snap = chat.build_history_snapshot(
+            user_message, intent, result,
+            context_value=context_value, draft=draft, history_documents=history_documents,
+        )
         existing = db.execute(
             "SELECT id, user_message FROM chat_history WHERE session=? AND client_id=? AND trace_id=? ORDER BY id DESC LIMIT 1",
             (session, client_id, trace_id),
@@ -440,8 +468,21 @@ def create_app(path: Path | None = None, *, settle_delay=2.0):
             ),
         )
 
+    def fallback_kind(result, message, intent):
+        events = {fact.get("event") for fact in result.get("facts", [])}
+        if events & {"intent.unknown", "payment.ineligible_request", "context.unmodifiable"}:
+            return "free"
+        if "history.empty" in events and chat._period(message.casefold(), datetime.now(chat.MINSK_ZONE).date()) == (None, None):
+            return "history_match" if intent == "history" else "archive"
+        if "input.invalid" in events and intent == "forecast":
+            msg = result.get("message") or ""
+            if not any(token in msg for token in ("BYN", "повторите запрос, указав только", "больше нуля")):
+                return "archive"
+        return None
+
     def run_chat(db, session, client, *, message="", account=None, trace_id=None, version=None, choice=None,
-                 intent=None, forecast_action=None, reasoning_plan=None, read_result=None, list_limit=None):
+                 intent=None, forecast_action=None, reasoning_plan=None, read_result=None, list_limit=None,
+                 active_draft=None, seed_context=None, allow_llm_fallback=False):
         if intent == "payment_status":
             if trace_id is not None:
                 trace_row(db, session, trace_id)
@@ -468,7 +509,7 @@ def create_app(path: Path | None = None, *, settle_delay=2.0):
                     "message": status["message"] if status else previous.get("summary", "Расчёт и проверка по сохранённым данным"),
                     "data": previous, "actions": [], "can_continue": False, "simulation": True}
         previous = trace_row(db, session, trace_id) if trace_id else None
-        context = None
+        context = seed_context
         if previous is not None:
             if previous["version"] != version or previous["expires_at"] <= time() or not previous["context"]:
                 raise HTTPException(409, "Уточнение больше не действует. Начните новый запрос")
@@ -490,7 +531,7 @@ def create_app(path: Path | None = None, *, settle_delay=2.0):
                 elif reasoning_plan is not None:
                     result = chat.execute_context_turn(
                         db, client, message, reasoning_plan,
-                        account=account, forecast_events=session_plans,
+                        account=account, forecast_events=session_plans, active_draft=active_draft,
                     )
                 else:
                     result = chat.handle_chat(
@@ -501,7 +542,12 @@ def create_app(path: Path | None = None, *, settle_delay=2.0):
         except bank.BankError as exc:
             result = {"state": "bank_error", "message": "Банк не смог ответить. Повторите запрос или уточните счёт",
                       "data": {}, "actions": [], "facts": [{"status": exc.status, "code": exc.code}]}
+        if allow_llm_fallback and read_result is None and list_limit is None and previous is None:
+            kind = fallback_kind(result, message, intent)
+            if kind is not None:
+                return {"_fallback": kind}
         facts = result.pop("facts", [])
+        history_documents = result.pop("history_documents", None)
         forecast_events = result.pop("forecast_events", None)
         forecast_account = result.pop("forecast_account", None)
         if forecast_events is not None and forecast_account is not None:
@@ -553,7 +599,7 @@ def create_app(path: Path | None = None, *, settle_delay=2.0):
         record_chat_turn(
             db, session, client, current_id,
             (context_value or {}).get("intent") or intent,
-            message, result, context_value=context_value, draft=draft,
+            message, result, context_value=context_value, draft=draft, history_documents=history_documents,
         )
         return {
             **result, "trace_id": current_id, "version": step,
@@ -584,6 +630,7 @@ def create_app(path: Path | None = None, *, settle_delay=2.0):
         pending_intent = None
         pending_purpose = False
         session_history = []
+        active_draft = None
         with connection(path) as db:
             token_hash = cookie_hash(request)
             existing_session = db.execute(
@@ -602,11 +649,15 @@ def create_app(path: Path | None = None, *, settle_delay=2.0):
                         pending_intent = pending["intent"]
                         pending_purpose = chat.awaits_payment_purpose(pending)
                 session_history = session_chat_history(db, existing_session["token_hash"], existing_session["client_id"])
+                active_draft = active_session_draft(
+                    db, existing_session["token_hash"], existing_session["client_id"], draft_id=body.draft_id,
+                )
         list_limit = chat.transaction_list_limit(body.message)
         intent = "archive" if list_limit is not None else chat.classify_message(
             model_url, body.message, pending_intent=pending_intent,
             **({"pending_purpose": True} if pending_purpose else {}),
             **({"history": session_history} if session_history else {}),
+            **({"active_draft": active_draft} if active_draft else {}),
             model_name=model_name, model_key=model_key,
         )
         if intent is None and chat.is_explanation_request(body.message):
@@ -615,24 +666,32 @@ def create_app(path: Path | None = None, *, settle_delay=2.0):
             intent in {"continue", "explain", "payment_status"}
             or chat.is_context_reply(body.message, pending_intent)
         )
+        if (
+            intent == "unknown" and model_url and not continuing_trace
+            and not chat.is_explicit_context_reference(body.message, intent)
+        ):
+            intent = "free"
         read_result = None
         if list_limit is None and intent in {"free", "archive"} and not continuing_trace:
             read_result = chat_read.respond(
                 path, existing_session["client_id"] if existing_session else client_id,
                 body.message, session_history, intent=intent, account=body.account,
-                url=model_url, model_name=model_name, model_key=model_key,
+                url=model_url, model_name=model_name, model_key=model_key, active_draft=active_draft,
             )
             if read_result is None:
                 intent = None
         reasoning_plan = None
-        if intent not in {None, "free", "archive"} and session_history and not continuing_trace and (
+        if intent not in {None, "free", "archive"} and (session_history or active_draft) and not continuing_trace and (
             intent in {"context_recall", "context_modify"}
             or chat.is_explicit_context_reference(body.message, intent)
         ):
             reasoning_plan = chat.reason_over_context(
                 model_url, body.message, session_history,
-                intent_hint=intent, model_name=model_name, model_key=model_key,
+                intent_hint=intent,
+                **({"active_draft": active_draft} if active_draft else {}),
+                model_name=model_name, model_key=model_key,
             )
+        target_client = existing_session["client_id"] if existing_session else client_id
         with connection(path, write=True) as db:
             session, client = session_for(
                 db, request, response if body.client_id is None and existing_session is None else None,
@@ -650,11 +709,59 @@ def create_app(path: Path | None = None, *, settle_delay=2.0):
                 )
                 payments.audit(db, trace_id, "chat.result", summary=message)
             else:
-                return run_chat(db, session, client, message=body.message, account=body.account,
-                                trace_id=body.trace_id if continuing_trace else None,
-                                version=body.version, intent=intent, reasoning_plan=reasoning_plan,
-                                read_result=read_result, list_limit=list_limit)
-        raise HTTPException(503, message)
+                outcome = run_chat(
+                    db, session, client, message=body.message, account=body.account,
+                    trace_id=body.trace_id if continuing_trace else None,
+                    version=body.version, intent=intent, reasoning_plan=reasoning_plan,
+                    read_result=read_result, list_limit=list_limit,
+                    active_draft=active_draft, allow_llm_fallback=bool(model_url),
+                )
+                if "_fallback" not in outcome:
+                    return outcome
+                fallback = outcome["_fallback"]
+        if intent is None:
+            raise HTTPException(503, message)
+
+        fallback_message = body.message
+        fallback_intent = intent
+        fallback_seed = None
+        fallback_read = None
+        if fallback == "history_match":
+            with connection(path) as ro_db, bank_gateway.use_gateway(gateway):
+                matched = chat.resolve_history_document_with_llm(
+                    model_url, ro_db, target_client, body.message, model_name=model_name, model_key=model_key,
+                )
+            if matched is not None:
+                doc = matched["document"]
+                recipient_token = doc.get("unp") or doc.get("name") or ""
+                parts = [f"Повтори платёж {recipient_token}"]
+                if matched["amount_cents"] is not None:
+                    parts.append(f"на {chat._cents_to_cmd(matched['amount_cents'])} BYN")
+                fallback_message = ", ".join(parts)
+                if matched["purpose"]:
+                    fallback_message += f", назначение: {matched['purpose']}"
+                fallback_intent = "history"
+                fallback_seed = {"_seeded": True, "selected_document": doc["document_id"]}
+            else:
+                fallback = "archive"
+        if fallback in {"archive", "free"}:
+            fallback_read = chat_read.respond(
+                path, target_client, body.message, session_history, intent=fallback,
+                account=body.account, url=model_url, model_name=model_name, model_key=model_key,
+                active_draft=active_draft,
+            )
+            if fallback_read is not None:
+                fallback_intent = fallback
+
+        with connection(path, write=True) as db:
+            session, client = session_for(db, request)
+            return run_chat(
+                db, session, client, message=fallback_message, account=body.account,
+                intent=fallback_intent,
+                reasoning_plan=reasoning_plan if fallback_seed is None and fallback_read is None else None,
+                read_result=fallback_read, active_draft=active_draft, seed_context=fallback_seed,
+                allow_llm_fallback=False,
+            )
 
     @app.post("/api/speech/transcribe")
     async def transcribe_speech(request: Request):
