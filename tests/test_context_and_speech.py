@@ -550,3 +550,65 @@ class ContextReasoningAndSpeechTests(TestCase):
             self.assertEqual(res["state"], "assistant_answer")
             self.assertFalse(res["can_continue"])
             self.assertIn("банковский платёжный ассистент", res["message"])
+
+    def test_po_naznacheniyu_and_pending_purpose_replies_are_not_blocked(self):
+        with TestClient(create_app(self.db_path)) as client:
+            self.assertEqual(client.post("/api/session", json={"client_id": 2000000020}).status_code, 200)
+
+            with patch("backend.chat.classify_message", return_value="saved_recipient"):
+                direct = client.post(
+                    "/api/chat",
+                    json={"message": "Переведи на ООО Бета 100 рублей по назначению тест."},
+                ).json()
+            self.assertEqual(direct["state"], "clarification")
+            self.assertEqual(direct["message"], "Выберите расчётный счёт.")
+            self.assertEqual(direct["actions"], [{"type": "choose"}])
+            chosen = client.post(
+                "/api/chat/choices",
+                json={
+                    "trace_id": direct["trace_id"],
+                    "version": direct["version"],
+                    "choice": direct["data"]["options"][0]["id"],
+                },
+            ).json()
+            self.assertEqual(chosen["state"], "preview")
+            self.assertEqual(chosen["data"]["draft"]["payment"]["purpose"], "тест")
+            self.assertEqual(chosen["data"]["draft"]["payment"]["amount_cents"], 10000)
+
+            for reply in ("тест", "за банковские операции"):
+                with self.subTest(reply=reply), TestClient(create_app(self.db_path)) as subclient:
+                    self.assertEqual(
+                        subclient.post("/api/session", json={"client_id": 2000000020}).status_code,
+                        200,
+                    )
+                    with patch("backend.chat.classify_message", return_value="saved_recipient"):
+                        step1 = subclient.post(
+                            "/api/chat",
+                            json={"message": "Переведи на ООО Бета 100 рублей"},
+                        ).json()
+                    self.assertEqual(step1["state"], "clarification")
+                    self.assertEqual(step1["message"], "За что платёж?")
+
+                    with patch("backend.chat.classify_message", return_value="free"):
+                        step2 = subclient.post(
+                            "/api/chat",
+                            json={
+                                "message": reply,
+                                "trace_id": step1["trace_id"],
+                                "version": step1["version"],
+                            },
+                        ).json()
+                    self.assertEqual(step2["state"], "clarification")
+                    self.assertEqual(step2["message"], "Выберите расчётный счёт.")
+                    trace = subclient.get(f"/api/traces/{step2['trace_id']}").json()
+                    self.assertFalse(any(f.get("event") == "security.policy_blocked" for f in trace["facts"]))
+                    step3 = subclient.post(
+                        "/api/chat/choices",
+                        json={
+                            "trace_id": step2["trace_id"],
+                            "version": step2["version"],
+                            "choice": step2["data"]["options"][0]["id"],
+                        },
+                    ).json()
+                    self.assertEqual(step3["state"], "preview")
+                    self.assertEqual(step3["data"]["draft"]["payment"]["purpose"], reply)

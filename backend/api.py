@@ -664,7 +664,7 @@ def create_app(path: Path | None = None, *, settle_delay=2.0):
                 active_draft = active_session_draft(
                     db, existing_session["token_hash"], existing_session["client_id"], draft_id=body.draft_id,
                 )
-        violation = assistant_skill.detect_policy_violation(body.message)
+        violation = assistant_skill.detect_policy_violation(body.message, pending_purpose=pending_purpose)
         if violation is not None:
             with connection(path, write=True) as db:
                 session, client = session_for(
@@ -728,6 +728,15 @@ def create_app(path: Path | None = None, *, settle_delay=2.0):
         )
         if intent is None and chat.is_explanation_request(body.message):
             intent = "explain"
+        if (
+            pending_purpose and intent in {"free", "unknown", "archive"}
+            and "?" not in body.message
+            and not chat.re.search(
+                rf"\b(?:{chat.EXPENSE}|{chat.REPEAT}|баланс|остаток|прогноз|покажи|найди|отмен\w*|нет)\b",
+                body.message.casefold(),
+            )
+        ):
+            intent = "continue"
         continuing_trace = body.trace_id is not None and (
             intent in {"continue", "explain", "payment_status"}
             or matched_text_choice
