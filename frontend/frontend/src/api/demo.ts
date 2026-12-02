@@ -1,4 +1,6 @@
 import Constants from 'expo-constants';
+import { File as ExpoFile } from 'expo-file-system';
+import { Platform } from 'react-native';
 
 export type DemoProfile = {
   id: number;
@@ -99,7 +101,8 @@ export async function demoRequest<T>(path: string, body?: unknown): Promise<T> {
       headers: Object.keys(headers).length ? headers : undefined,
       body: isPost ? JSON.stringify(body) : undefined,
     });
-  } catch {
+  } catch (err) {
+    console.warn('Demo API request failed:', path, err);
     throw new DemoApiError(0, 'Локальный сервер недоступен. Проверьте подключение и повторите запрос');
   }
 
@@ -141,51 +144,49 @@ function fileExtensionForMime(mimeType?: string): string {
   return '.webm';
 }
 
+function blobToBase64(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error('Не удалось прочитать аудиозапись'));
+    reader.onloadend = () => {
+      const result = typeof reader.result === 'string' ? reader.result : '';
+      const comma = result.indexOf(',');
+      resolve(comma >= 0 ? result.slice(comma + 1) : result);
+    };
+    reader.readAsDataURL(blob);
+  });
+}
+
 export async function transcribeSpeech(uri: string, mimeType?: string): Promise<SpeechTranscription> {
-  const url = `${apiBaseUrl()}/api/speech/transcribe`;
-  const form = new FormData();
-  const isBrowserUri = uri.startsWith('blob:') || uri.startsWith('data:');
-  if (isBrowserUri) {
-    const media = await fetch(uri);
-    const blob = await media.blob();
-    const resolvedType = mimeType || blob.type || 'audio/webm';
-    form.append('file', blob, `voice${fileExtensionForMime(resolvedType)}`);
-  } else {
-    const resolvedType = mimeType || 'audio/m4a';
-    const ext = uri.match(/\.[a-z0-9]+$/i)?.[0] ?? fileExtensionForMime(resolvedType);
-    form.append('file', { uri, name: `voice${ext}`, type: resolvedType } as unknown as Blob);
-  }
-  const headers: Record<string, string> = {};
-  if (sessionToken) {
-    headers['X-Demo-Session'] = sessionToken;
-  }
-  let response: Response;
+  let audioBase64 = '';
+  let resolvedType = mimeType || (Platform.OS === 'web' ? 'audio/webm' : 'audio/m4a');
+  let filename = `voice${fileExtensionForMime(resolvedType)}`;
+
   try {
-    response = await fetch(url, {
-      method: 'POST',
-      credentials: 'include',
-      headers: Object.keys(headers).length ? headers : undefined,
-      body: form,
-    });
+    if (Platform.OS !== 'web' && !uri.startsWith('blob:') && !uri.startsWith('data:')) {
+      const ext = uri.match(/\.[a-z0-9]+$/i)?.[0] ?? fileExtensionForMime(resolvedType);
+      filename = `voice${ext}`;
+      audioBase64 = await new ExpoFile(uri).base64();
+    } else {
+      const media = await fetch(uri);
+      const blob = await media.blob();
+      resolvedType = mimeType || blob.type || 'audio/webm';
+      filename = `voice${fileExtensionForMime(resolvedType)}`;
+      audioBase64 = await blobToBase64(blob);
+    }
   } catch {
-    throw new DemoApiError(0, 'Локальный сервер недоступен. Проверьте подключение и повторите запись');
+    throw new DemoApiError(0, 'Не удалось прочитать аудиозапись с устройства. Повторите запись.');
   }
-  const nextToken = response.headers.get('x-demo-session');
-  if (nextToken) {
-    sessionToken = nextToken;
+
+  if (!audioBase64) {
+    throw new DemoApiError(0, 'Аудиозапись пуста. Повторите запись.');
   }
-  const payload = await response.json().catch(() => undefined);
-  if (!response.ok) {
-    throw new DemoApiError(
-      response.status,
-      typeof payload?.detail === 'string' ? payload.detail : 'Не удалось распознать голосовую команду',
-      typeof payload?.code === 'string' ? payload.code : undefined,
-    );
-  }
-  if (!payload || typeof payload.text !== 'string') {
-    throw new DemoApiError(response.status, 'Получен неожиданный ответ сервиса распознавания речи');
-  }
-  return payload as SpeechTranscription;
+
+  return demoRequest<SpeechTranscription>('/api/speech/transcribe', {
+    audio_base64: audioBase64,
+    filename,
+    content_type: resolvedType,
+  });
 }
 
 export function getDemoDocument(id: number): Promise<DemoDocument> {

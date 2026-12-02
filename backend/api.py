@@ -1,4 +1,6 @@
 import asyncio
+import base64
+import binascii
 from contextlib import asynccontextmanager, suppress
 from datetime import date as Date, datetime
 from decimal import Decimal
@@ -14,7 +16,7 @@ from time import time
 from typing import Annotated, Literal
 from uuid import UUID, uuid4
 
-from fastapi import FastAPI, File, HTTPException, Query, Request, Response, UploadFile
+from fastapi import FastAPI, HTTPException, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
@@ -120,6 +122,12 @@ class ChallengeInput(VersionInput):
 
 class ConfirmInput(VersionInput):
     code: Annotated[str, Field(pattern=r"^[0-9]{4}$")] | None = None
+
+
+class SpeechJsonInput(Input):
+    audio_base64: Annotated[str, Field(min_length=1, max_length=35_000_000)]
+    filename: Annotated[str, Field(min_length=1, max_length=80)] = "voice.m4a"
+    content_type: Annotated[str, Field(min_length=1, max_length=80)] = "audio/m4a"
 
 
 def trace_row(db, session, trace_id=None):
@@ -625,17 +633,36 @@ def create_app(path: Path | None = None, *, settle_delay=2.0):
         raise HTTPException(503, message)
 
     @app.post("/api/speech/transcribe")
-    async def transcribe_speech(request: Request, file: UploadFile = File(...)):
+    async def transcribe_speech(request: Request):
         with connection(path) as db:
             session_for(db, request)
-        payload = await file.read()
+        ctype = (request.headers.get("content-type") or "").casefold()
+        if "application/json" in ctype:
+            try:
+                raw_json = await request.json()
+            except ValueError as exc:
+                raise HTTPException(422, "Некорректный JSON с аудиозаписью") from exc
+            body = SpeechJsonInput.model_validate(raw_json)
+            try:
+                payload = base64.b64decode(body.audio_base64, validate=True)
+            except (binascii.Error, ValueError) as exc:
+                raise HTTPException(422, "Некорректные данные аудиозаписи") from exc
+            filename, file_ctype = body.filename, body.content_type
+        else:
+            form = await request.form()
+            uploaded = form.get("file")
+            if uploaded is None or not hasattr(uploaded, "read"):
+                raise HTTPException(422, "Передайте аудиофайл в поле file")
+            payload = await uploaded.read()
+            filename = getattr(uploaded, "filename", None) or "voice.webm"
+            file_ctype = getattr(uploaded, "content_type", None) or "audio/webm"
         try:
             return await asyncio.to_thread(
                 speech.transcribe_audio,
                 whisper_base,
                 payload,
-                filename=file.filename,
-                content_type=file.content_type,
+                filename=filename,
+                content_type=file_ctype,
                 language=whisper_language,
             )
         except speech.SpeechUnavailableError as exc:

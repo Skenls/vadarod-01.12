@@ -1,3 +1,4 @@
+import base64
 from contextlib import closing
 from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -218,6 +219,18 @@ class ContextReasoningAndSpeechTests(TestCase):
             self.assertTrue(payload["simulation"])
             self.assertEqual(captured[0][0], "/v1/audio/transcriptions")
             self.assertIn(b"FAKEAUDIO", captured[0][2])
+
+            res_json = client.post(
+                "/api/speech/transcribe",
+                json={
+                    "audio_base64": base64.b64encode(b"FAKEJSONAUDIO").decode(),
+                    "filename": "voice.m4a",
+                    "content_type": "audio/m4a",
+                },
+            )
+            self.assertEqual(res_json.status_code, 200, res_json.text)
+            self.assertEqual(res_json.json()["text"], "Повтори платёж ООО Альфа на 850 рублей")
+            self.assertIn(b"FAKEJSONAUDIO", captured[1][2])
 
         with self.assertRaises(speech.SpeechUnavailableError):
             speech.transcribe_audio("https://evil.example.com/v1", b"AUDIO")

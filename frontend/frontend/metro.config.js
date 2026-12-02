@@ -37,7 +37,11 @@ module.exports = (() => {
               proxyRes.pipe(res);
             },
           );
-          proxyReq.on('error', () => {
+          proxyReq.setTimeout(120000, () => {
+            proxyReq.destroy(new Error('Backend proxy timeout'));
+          });
+          proxyReq.on('error', (err) => {
+            console.error('Metro proxy error:', req.url, err?.message || err);
             if (!res.headersSent) {
               res.writeHead(502, { 'Content-Type': 'application/json' });
             }
