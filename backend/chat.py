@@ -613,6 +613,47 @@ def _choice_result(kind, options, context, prompt, facts):
     )
 
 
+def transaction_list_limit(message):
+    match = re.fullmatch(r"покаж(?:и|ите)\s+(?:мои\s+)?(?P<recent>последние\s+)?транзакции[.!?]*",
+                         message.strip(), re.I)
+    if match:
+        return 5 if match["recent"] else 20
+    return None
+
+
+def _executed_history(conn, client_id, today, page_size, facts):
+    history = []
+    for offset in range(0, 1000000, page_size):
+        page = _bank_call(
+            facts, "documents", conn, client_id,
+            doc_type="PAYDOCBY", status_id=17041, limit=page_size, offset=offset,
+        )
+        history.extend(_decode(item, today) for item in page)
+        if len(page) < page_size:
+            break
+    history.sort(key=lambda item: (item["execution_date"] or date.min, item["document_id"]), reverse=True)
+    return history
+
+
+def list_transactions(conn, client_id, limit):
+    facts = []
+    history = _executed_history(conn, client_id, datetime.now(MINSK_ZONE).date(), 100, facts)
+    if not history:
+        return _result("not_found", "В архиве профиля нет исполненных исходящих платежей.", facts=facts)
+    transactions = [_public_history(item) for item in history[:limit]]
+    for item in transactions:
+        facts.append({"event": "history.selected", **{
+            field: item[field] for field in ("document_id", "execution_date", "amount_cents")
+        }})
+    return _result(
+        "transactions",
+        f"Показано исполненных исходящих платежей: {len(transactions)} из {len(history)}.",
+        data={"transactions": transactions},
+        actions=[{"type": "open_document", "document_id": item["document_id"]} for item in transactions],
+        facts=facts,
+    )
+
+
 def handle_chat(conn, client_id, message, *, account=None, context=None, choice=None, intent=None,
                 today=None, page_size=20, forecast_events=None, forecast_action=None):
     """Recognize a chat request and return presentation data and optional local draft."""
@@ -781,14 +822,7 @@ def handle_chat(conn, client_id, message, *, account=None, context=None, choice=
         if intent in {"history", "find_transactions", "forecast"}:
             step = "documents"
             try:
-                for offset in range(0, 1000000, page_size):
-                    page = _bank_call(
-                        facts, "documents", conn, client_id,
-                        doc_type="PAYDOCBY", status_id=17041, limit=page_size, offset=offset,
-                    )
-                    history.extend(_decode(item, today) for item in page)
-                    if len(page) < page_size:
-                        break
+                history = _executed_history(conn, client_id, today, page_size, facts)
             except bank.BankError as error:
                 if error.status < 500 or intent != "forecast" or forecast_action:
                     raise
@@ -796,7 +830,6 @@ def handle_chat(conn, client_id, message, *, account=None, context=None, choice=
                               "http_status": error.status, "code": error.code})
                 history_available = False
                 history.clear()
-            history.sort(key=lambda item: (item["execution_date"] or date.min, str(item["document_id"])), reverse=True)
 
         if intent in {"history", "find_transactions"}:
             recipient_query = context.get("search_recipient_query", command)

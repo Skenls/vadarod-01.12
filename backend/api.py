@@ -441,7 +441,7 @@ def create_app(path: Path | None = None, *, settle_delay=2.0):
         )
 
     def run_chat(db, session, client, *, message="", account=None, trace_id=None, version=None, choice=None,
-                 intent=None, forecast_action=None, reasoning_plan=None, read_result=None):
+                 intent=None, forecast_action=None, reasoning_plan=None, read_result=None, list_limit=None):
         if intent == "payment_status":
             if trace_id is not None:
                 trace_row(db, session, trace_id)
@@ -483,7 +483,9 @@ def create_app(path: Path | None = None, *, settle_delay=2.0):
                     row["account"]: json.loads(row["events"])
                     for row in db.execute("SELECT account, events FROM forecast_plans WHERE session=?", (session,))
                 }
-                if read_result is not None:
+                if list_limit is not None:
+                    result = chat.list_transactions(db, client, list_limit)
+                elif read_result is not None:
                     result = read_result
                 elif reasoning_plan is not None:
                     result = chat.execute_context_turn(
@@ -597,7 +599,8 @@ def create_app(path: Path | None = None, *, settle_delay=2.0):
                     if previous["version"] == body.version and previous["expires_at"] > time() and previous["context"]:
                         pending_intent = json.loads(previous["context"])["intent"]
                 session_history = session_chat_history(db, existing_session["token_hash"], existing_session["client_id"])
-        intent = chat.classify_message(
+        list_limit = chat.transaction_list_limit(body.message)
+        intent = "archive" if list_limit is not None else chat.classify_message(
             model_url, body.message, pending_intent=pending_intent,
             **({"history": session_history} if session_history else {}),
             model_name=model_name, model_key=model_key,
@@ -609,7 +612,7 @@ def create_app(path: Path | None = None, *, settle_delay=2.0):
             or chat.is_context_reply(body.message, pending_intent)
         )
         read_result = None
-        if intent in {"free", "archive"} and not continuing_trace:
+        if list_limit is None and intent in {"free", "archive"} and not continuing_trace:
             read_result = chat_read.respond(
                 path, existing_session["client_id"] if existing_session else client_id,
                 body.message, session_history, intent=intent, account=body.account,
@@ -646,7 +649,7 @@ def create_app(path: Path | None = None, *, settle_delay=2.0):
                 return run_chat(db, session, client, message=body.message, account=body.account,
                                 trace_id=body.trace_id if continuing_trace else None,
                                 version=body.version, intent=intent, reasoning_plan=reasoning_plan,
-                                read_result=read_result)
+                                read_result=read_result, list_limit=list_limit)
         raise HTTPException(503, message)
 
     @app.post("/api/speech/transcribe")

@@ -31,6 +31,21 @@ class ChatReadTests(TestCase):
             "В июне 2020 года, код <число>.",
         )
 
+    @patch("backend.chat.classify_message", return_value=None)
+    def test_transaction_lists_work_without_the_model(self, classifier):
+        for phrase, ids in (
+            ("покажи мои транзакции", list(range(20095197, 20095191, -1))),
+            ("покажи мои последние транзакции", list(range(20095197, 20095192, -1))),
+        ):
+            with self.subTest(phrase=phrase):
+                result = self.ask(phrase)
+                self.assertEqual(result["state"], "transactions")
+                self.assertEqual([row["document_id"] for row in result["data"]["transactions"]], ids)
+                self.assertEqual([action["document_id"] for action in result["actions"]], ids)
+                self.assertEqual(result["data"]["transactions"][0]["amount_cents"], 675080)
+        classifier.assert_not_called()
+        self.assertEqual(self.client.get("/api/drafts").json()["drafts"], [])
+
     @patch("backend.chat.classify_message", side_effect=["free", "archive"])
     @patch("backend.chat._call_local_llm")
     def test_free_answer_uses_scoped_documents_and_history(self, model, _classifier):
