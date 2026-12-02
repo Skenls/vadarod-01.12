@@ -18,13 +18,13 @@ uv run --locked --env-file .env python -m backend.archive
 uv run --locked --env-file .env uvicorn backend.web:create_web_app --factory --host 127.0.0.1 --port 8000 --no-access-log
 ```
 
-Для запуска стенда в Docker используются [docker-compose.yml](../docker-compose.yml), [Dockerfile.backend](../Dockerfile.backend) и [Dockerfile.expo](../Dockerfile.expo).
+Для запуска всего стенда в Docker (`llama` + `backend` + `expo` в режиме `--tunnel` с выводом QR-кода) используются [docker-compose.yml](../docker-compose.yml), [Dockerfile.backend](../Dockerfile.backend) и [Dockerfile.expo](../Dockerfile.expo).
 
 ```bash
 docker compose up --build
 ```
 
-По умолчанию порты модели, API и Metro опубликованы только на loopback. Expo запускается в режиме LAN с `EXPO_OFFLINE=1`. Для показа на телефоне в выделенной локальной сети задайте `EXPO_BIND_IP` равным локальному IPv4-адресу компьютера, доступному с телефона. Пересоберите и запустите Metro командой `docker compose up -d --build expo`. Возьмите QR из `docker compose logs --tail=80 expo` и откройте его в Expo Go. Порты модели и API остаются на loopback. Metro проксирует `/api/*` и `/healthz` внутри Docker ([конфигурация](../frontend/frontend/metro.config.js)). Изменение закрывает D7 и распространяется на стенд приёмки B5.
+Контейнер `expo` монтирует `${EXPO_HOME_DIR:-~/.expo}` и при отсутствии активной сессии (`expo whoami`) автоматически выполняет вход перед стартом (`EXPO_TOKEN`, `EXPO_USERNAME`/`EXPO_PASSWORD` или интерактивный `expo login --no-browser` при наличии TTY). Запросы `/api/*` и `/healthz` в dev/tunnel-режиме автоматически проксируются через Metro ([metro.config.js](../frontend/frontend/metro.config.js) → `EXPO_INTERNAL_API_URL=http://backend:8000`), поэтому ручная привязка к IP машины не требуется. Порты `llama`, `backend` и хостовый `8081` остаются на loopback. Для обновления мобильного бандла выполните `docker compose up -d --build expo` и возьмите актуальный QR из `docker compose logs --tail=80 expo`. (Решение восстановить `--tunnel` для демо-стенда принято 2 декабря 2026 года, см. [D7](tz-remediation.md#d7-обновлено-по-решению-демо).)
 
 Откройте [локальное демо](http://127.0.0.1:8000), нажмите «Войти в демо», затем плавающую кнопку чата справа внизу. Счета и документы берутся из того же профиля, который использует чат. Между организациями можно переключаться из шапки. P1, P2 и прогноз удобно запускать из подсказок в чате. Для работы в режиме разработки можно запустить `backend.api:create_app` вместо `backend.web:create_web_app` и выполнить `npm run web -- --localhost --port 8081` из `frontend/frontend`.
 
@@ -96,7 +96,7 @@ MVP использует один счёт, баланс и историю PAYDO
 
 ## Контракты API
 
-Браузер открывает или переключает демо-профиль через `POST /api/session`. `GET /api/session` восстанавливает его после перезагрузки, `POST /api/session/logout` завершает сессию. Счета, архив и список сохранённых карточек доступны через `GET /api/accounts`, `GET /api/documents` и `GET /api/drafts`. Выбор другого профиля выдаёт новую сессию. История введённых реплик живёт в интерфейсе, а карточки восстанавливаются сервером по HTTP-only cookie (с fallback-передачей токена через заголовок `X-Demo-Session` для Expo Go).
+Браузер открывает или переключает демо-профиль через `POST /api/session`. `GET /api/session` восстанавливает его после перезагрузки, `POST /api/session/logout` завершает сессию. Счета, архив и список сохранённых карточек доступны через `GET /api/accounts`, `GET /api/documents` и `GET /api/drafts`. Выбор другого профиля выдаёт новую сессию. История введённых реплик живёт в интерфейсе, а карточки восстанавливаются сервером по HTTP-only cookie (с fallback-передачей токена через заголовок `X-Demo-Session` для Expo Go и Expo-туннеля `*.on.expo.app`, где прокси не пробрасывает `Cookie`).
 
 Фасадный API приложения использует `POST /api/chat`, `POST /api/chat/choices`, `POST /api/chat/forecast-action`, `GET /api/drafts/{id}`, `POST /api/drafts/{id}/signature-challenge`, `POST /api/drafts/{id}/confirm`, `POST /api/drafts/{id}/cancel`, `GET /api/traces/{id}` и `GET /healthz`. Чат возвращает `trace_id`, состояние, данные и допустимые действия. Для уточнения, повторного чтения остатка и действия с прогнозом необходимы ID трассы и версия шага. Для отмены текстом передаются `draft_id` и `draft_version` целевой карточки. Запрос статуса по `trace_id` выбирает указанную карточку, запрос без ID выбирает последнюю карточку сессии. В `payment_status` передаются статус плательщика, источник и признак `beneficiary_credit: unknown`. Запрос кода указывает карточку и версию. Форма подтверждения передаёт ту же версию и учебный код. Выдача кода относится к фасаду демо. В банковском пакете описан только вызов подписания с `OTP_SMS`, отдельная выдача кода там отсутствует. Факты, переход к исходной записи и видимый аудит ограничены сессией. Продолжающиеся и неизвестные результаты подтверждения доступны по тому же ID карточки.
 

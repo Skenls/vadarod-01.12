@@ -20,7 +20,7 @@
   ```bash
   docker compose up --build
   ```
-  Порты `11434` (`llama`), `8000` (`backend`) и `8081` (`expo`) по умолчанию привязаны к `127.0.0.1`. Для мобильного показа в частной сети задаётся `EXPO_BIND_IP`.
+  Порты `11434` (`llama`), `8000` (`backend`) и `8081` (`expo`) на хосте привязаны к `127.0.0.1`. Контейнер `expo` запускается в режиме `--tunnel` с проксированием `/api/*` и `/healthz` на `http://backend:8000` для быстрого показа на телефоне через QR в Expo Go.
 - **Сброс состояния стенда**:
   - Локальный запуск: удалите файл SQLite, указанный в `VADAROD_DB` (по умолчанию `.var/demo.sqlite3`), заново выполните `uv run --locked --env-file .env python -m backend.archive` и перезапустите `uvicorn`.
   - Docker Compose: `docker compose down -v && docker compose up --build` (удаляет том `vadarod_var` и при старте импортирует пакет заново).

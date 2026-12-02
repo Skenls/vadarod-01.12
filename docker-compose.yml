@@ -54,11 +54,18 @@ services:
     build:
       context: .
       dockerfile: Dockerfile.expo
+    env_file:
+      - path: .env
+        required: false
     environment:
+      EXPO_PUBLIC_API_URL: ${EXPO_PUBLIC_API_URL:-}
       EXPO_INTERNAL_API_URL: http://backend:8000
-      REACT_NATIVE_PACKAGER_HOSTNAME: ${EXPO_BIND_IP:-127.0.0.1}
+      EXPO_NO_TELEMETRY: "1"
     ports:
-      - "${EXPO_BIND_IP:-127.0.0.1}:8081:8081"
+      - "127.0.0.1:8081:8081"
+    volumes:
+      - ${EXPO_HOME_DIR:-~/.expo}:/root/.expo
+    stdin_open: true
     tty: true
     depends_on:
       - backend
