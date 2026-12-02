@@ -29,7 +29,7 @@
 
 ### Закреплённые версии модели и зависимостей
 
-- **Локальная модель (`docker-compose.yml`, `.env.example`)**: `Qwen3.5-4B-Q4_K_M.gguf` (`ghcr.io/ggml-org/llama.cpp:server`, alias `Qwen3.5-4B` / `qwen3:4b`, `--ctx-size 32768`, `--flash-attn on`, `--cache-type-k q8_0`, `--cache-type-v q8_0`, бюджет `LLAMA_CONTEXT_MEMORY_MB=2048`, `--parallel 1`, `--reasoning off`, `--reasoning-budget 0`) и офлайн-сервис `whisper` (`Dockerfile.whisper`, `faster-whisper==1.1.1`, смонтированный путь `WHISPER_MODEL_PATH=/whisper-models/large-v3-turbo`, `compute_type=int8`, `beam_size=5`, `language=ru`, `local_files_only=True`).
+- **Локальная модель (`docker-compose.yml`, `.env.example`)**: `Qwen3.5-4B-Q4_K_M.gguf` (`ghcr.io/ggml-org/llama.cpp:server`, alias `Qwen3.5-4B` / `qwen3:4b`, `--ctx-size 32768`, `--flash-attn on`, `--cache-type-k q8_0`, `--cache-type-v q8_0`, бюджет `LLAMA_CONTEXT_MEMORY_MB=2048`, `--parallel 1`, `--reasoning off`, `--reasoning-budget 0`) и офлайн-сервис `whisper` (`Dockerfile.whisper`, `faster-whisper==1.2.1`, смонтированный путь `WHISPER_MODEL_PATH=/whisper-models/large-v3-turbo`, `compute_type=int8`, `beam_size=5`, `language=ru`, `local_files_only=True`).
 - **Python (`pyproject.toml`, `uv.lock`)**: `Python >= 3.12`, `fastapi==0.165.0`, `httpx2==2.17.0`, `pydantic==2.14.4`, `python-multipart==0.0.34`, `starlette==1.10.0`, `uvicorn==0.55.0`.
 - **Мобильный и веб-клиент (`frontend/frontend/package.json`, `package-lock.json`)**: `expo ~58.1.0`, `expo-audio ~58.0.12`, `expo-router ~58.0.33`, `react 19.3.0`, `react-native 0.88.1`, `react-native-web ~0.21.4`, `typescript ~6.0.3`.
 

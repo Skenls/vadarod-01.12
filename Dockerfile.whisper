@@ -5,9 +5,11 @@ FROM python:3.12-slim
 ENV PYTHONUNBUFFERED=1
 
 RUN pip install --no-cache-dir \
+    av==14.2.0 \
     fastapi==0.115.12 \
-    faster-whisper==1.1.1 \
+    faster-whisper==1.2.1 \
     python-multipart==0.0.20 \
+    requests==2.32.3 \
     uvicorn==0.34.0
 
 WORKDIR /app
